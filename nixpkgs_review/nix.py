@@ -330,7 +330,7 @@ def multi_system_eval(
         if nix_eval.returncode != 0:
             delete = False
             msg = (
-                f"{' '.join(cmd)} failed to run, {attr_json.name} was stored inspection"
+                f"{' '.join(cmd)} failed to run, {attr_json.name} was stored for inspection"
             )
             raise NixpkgsReviewError(msg)
 
