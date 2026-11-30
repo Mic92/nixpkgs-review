@@ -329,9 +329,7 @@ def multi_system_eval(
         nix_eval = subprocess.run(cmd, stdout=subprocess.PIPE, text=True, check=False)
         if nix_eval.returncode != 0:
             delete = False
-            msg = (
-                f"{' '.join(cmd)} failed to run, {attr_json.name} was stored inspection"
-            )
+            msg = f"{' '.join(cmd)} failed to run, {attr_json.name} was stored for inspection"
             raise NixpkgsReviewError(msg)
 
         systems_packages: dict[System, NixEvalResult] = {
