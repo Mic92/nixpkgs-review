@@ -8,7 +8,7 @@ import socket
 import subprocess
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, Literal
+from typing import TYPE_CHECKING, Any, Literal
 
 from .github import DEFAULT_GITHUB_REPO, pr_url
 from .utils import (
@@ -278,7 +278,7 @@ def _verify_build_outputs(
             fut.result()
 
 
-def _serialize_attrs(attrs: list[Attr]) -> list[dict]:
+def _serialize_attrs(attrs: list[Attr]) -> list[dict[str, Any]]:
     return [a.serialize() for a in attrs]
 
 
@@ -305,7 +305,7 @@ class SystemReport:
             else:
                 self.built.append(attr)
 
-    def serialize(self) -> dict[str, list[dict]]:
+    def serialize(self) -> dict[str, list[dict[str, Any]]]:
         return {
             "broken": _serialize_attrs(self.broken),
             "non-existent": _serialize_attrs(self.non_existent),

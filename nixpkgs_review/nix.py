@@ -9,7 +9,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from sys import platform
 from tempfile import NamedTemporaryFile
-from typing import TYPE_CHECKING, NotRequired, TypedDict
+from typing import TYPE_CHECKING, Any, NotRequired, TypedDict
 
 from .errors import NixpkgsReviewError
 from .utils import ROOT, System, info, sh, warn
@@ -88,7 +88,7 @@ class Attr:
             with_output(output): path for output, path in (self.outputs or {}).items()
         }
 
-    def serialize(self) -> dict:
+    def serialize(self) -> dict[str, Any]:
         return {"name": self.name, "aliases": self.aliases}
 
 
