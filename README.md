@@ -255,6 +255,23 @@ shell will be opened for each of them after the previous shell has been closed.
 Tip: Since it's hard to keep track of the numbers, for each opened shell the
 corresponding pull request URL is shown.
 
+## Cleaning up the cache
+
+Each review keeps its directory (report, logs and `result` symlinks) in a
+`nixpkgs-review` folder inside the cache directory: `$NIXPKGS_REVIEW_CACHE_DIR`
+if set, otherwise `$XDG_CACHE_HOME` or `~/.cache`. Use the `clean` subcommand to
+list and remove them:
+
+```console
+$ nixpkgs-review clean --dry-run
+$ nixpkgs-review clean --older-than 30d --yes
+```
+
+`--older-than` takes a number followed by `s`, `m`, `h`, `d` or `w` and compares
+it with the last modification time of each review directory. Without `--yes`,
+`clean` asks for confirmation before it removes anything. Do not run it while a
+review is in progress.
+
 ## Remote builder
 
 Nixpkgs-review will pass all arguments given in `--build-arg` to `nix-build`:

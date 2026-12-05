@@ -16,6 +16,7 @@ from typing import TYPE_CHECKING, Any, cast
 from nixpkgs_review.utils import nix_nom_tool
 
 from .approve import approve_command
+from .clean import clean_command, duration_type
 from .comments import show_comments
 from .merge import merge_command
 from .post_result import post_result_command
@@ -398,6 +399,34 @@ def parse_args(command: str, args: list[str]) -> argparse.Namespace:
     )
     merge_parser.set_defaults(func=merge_command)
 
+    clean_parser = subparsers.add_parser(
+        "clean",
+        help="Remove review directories from the cache",
+        description="Remove the directories that reviews leave in the cache. "
+        "A directory counts as old once its last modification is older than --older-than. "
+        "Do not clean while a review is running.",
+    )
+    clean_parser.add_argument(
+        "--older-than",
+        type=duration_type,
+        metavar="DURATION",
+        help="Only remove review directories not modified for this long, "
+        "e.g. 30d, 12h or 2w (units: s, m, h, d, w). Removes all of them if omitted",
+    )
+    clean_parser.add_argument(
+        "-n",
+        "--dry-run",
+        action="store_true",
+        help="Only list what would be removed",
+    )
+    clean_parser.add_argument(
+        "-y",
+        "--yes",
+        action="store_true",
+        help="Do not ask for confirmation before removing",
+    )
+    clean_parser.set_defaults(func=clean_command)
+
     parsers = [
         approve_parser,
         comments_parser,
@@ -444,6 +473,7 @@ def check_common_flags(args: argparse.Namespace) -> bool:
 
 def main(command: str, raw_args: list[str]) -> str:
     args = parse_args(command, raw_args)
-    if not check_common_flags(args):
+    # `clean` does not take the flags shared by the review subcommands
+    if args.subcommand != "clean" and not check_common_flags(args):
         sys.exit(1)
     return cast("str", args.func(args))
