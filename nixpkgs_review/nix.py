@@ -293,6 +293,25 @@ def _nix_eval_filter(packages: NixEvalResult, store: str | None) -> list[Attr]:
     return list(attr_by_path.values()) + broken
 
 
+def check_eval_error(job: dict[str, object]) -> None:
+    # Both expressions put the system first. Skipping an error at or above
+    # that level would drop a whole system from the review. Even for a single
+    # package, nix-eval-jobs reports exhausted retries as a nonfatal error
+    # with no separate error code.
+    path = job.get("attrPath")
+    error = str(job["error"])
+    if (
+        isinstance(path, list)
+        and len(path) > 1
+        and not job.get("fatal")
+        and not error.startswith("evaluation exceeded the memory budget")
+    ):
+        return
+    location = ".".join(map(str, path)) if isinstance(path, list) and path else "<root>"
+    msg = f"Failed to evaluate {location}: {error}"
+    raise NixpkgsReviewError(msg)
+
+
 def multi_system_eval(
     attr_names_per_system: dict[System, set[str]],
     build_config: BuildConfig,
@@ -340,10 +359,8 @@ def multi_system_eval(
             if not isinstance(raw_result, dict):
                 msg = f"Expected eval result to be a dict, got {type(raw_result)}"
                 raise TypeError(msg)
-            # Skip error entries from nix-eval-jobs (e.g. system-level
-            # evaluation failures) which lack per-package attrPath.
-            # nix-eval-jobs already prints these errors to stderr.
             if "error" in raw_result:
+                check_eval_error(raw_result)
                 continue
             eval_result: NixEvalProps = raw_result  # type: ignore[assignment]
             system = eval_result["attrPath"][0]
