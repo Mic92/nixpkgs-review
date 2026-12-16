@@ -196,9 +196,13 @@ def default_eval_resources(
         return workers, max_memory_size
     if workers:
         return workers, max(MIN_WORKER_MIB, min(budget // workers, LONE_WORKER_MIB))
+    auto_memory = max_memory_size is None
     if max_memory_size is None:
         max_memory_size = max(MIN_WORKER_MIB, min(budget // cores, MAX_WORKER_MIB))
     workers = max(1, min(budget // max_memory_size, cores, MAX_AUTO_WORKERS))
     if workers == 1:
         max_memory_size = max(max_memory_size, min(budget, LONE_WORKER_MIB))
+    elif auto_memory and workers < min(cores, MAX_AUTO_WORKERS):
+        # Memory limited the worker count. Share the remainder between them.
+        max_memory_size = budget // workers
     return workers, max_memory_size
