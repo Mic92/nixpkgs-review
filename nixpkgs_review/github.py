@@ -295,9 +295,7 @@ class GithubClient:
 
         return cast("list[GitHubWorkflowRun]", workflow_runs_list)
 
-    def _process_comparison_artifact(
-        self, artifact_id: int
-    ) -> dict[System, set[str]] | None:
+    def _process_comparison_artifact(self, artifact_id: int) -> dict[System, set[str]]:
         raw = self.get_json_from_artifact(
             workflow_id=artifact_id,
             json_filename="changed-paths.json",
@@ -315,7 +313,7 @@ class GithubClient:
         for system, diff in (changed_paths.get("attrdiffByPlatform") or {}).items():
             packages = packages_per_system.setdefault(system, set())
             packages.update(diff.get("added", []), diff.get("removed", []))
-        return packages_per_system or None
+        return packages_per_system
 
     def get_github_action_eval_result(
         self, pr: GitHubPullRequest
@@ -349,10 +347,7 @@ class GithubClient:
             artifacts = cast("list[GitHubArtifact]", artifacts_list)
 
             for artifact in artifacts:
-                if artifact["name"] != "comparison":
-                    continue
-                result = self._process_comparison_artifact(artifact["id"])
-                if result is not None:
-                    return result
+                if artifact["name"] == "comparison":
+                    return self._process_comparison_artifact(artifact["id"])
 
         return None
