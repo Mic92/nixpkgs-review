@@ -32,7 +32,7 @@ class DisableKeyboardInterrupt:
         signal.signal(signal.SIGINT, self.old_handler)
 
 
-def create_cache_directory(name: str) -> Path | TemporaryDirectory[str]:
+def cache_base_directory() -> Path | None:
     if app_cache_dir := os.environ.get("NIXPKGS_REVIEW_CACHE_DIR"):
         xdg_cache = Path(app_cache_dir)
     elif xdg_cache_raw := os.environ.get("XDG_CACHE_HOME"):
@@ -40,11 +40,17 @@ def create_cache_directory(name: str) -> Path | TemporaryDirectory[str]:
     elif home := os.environ.get("HOME"):
         xdg_cache = Path(home) / ".cache"
     else:
-        # we are in a temporary directory
-        return TemporaryDirectory()
+        return None
 
     # There is no guarantee that environment variables are set to absolute paths.
-    xdg_cache = xdg_cache.absolute()
+    return xdg_cache.absolute()
+
+
+def create_cache_directory(name: str) -> Path | TemporaryDirectory[str]:
+    xdg_cache = cache_base_directory()
+    if xdg_cache is None:
+        # we are in a temporary directory
+        return TemporaryDirectory()
 
     for counter in range(1000):  # Prevent infinite loop
         final_name = name if counter == 0 else f"{name}-{counter}"
