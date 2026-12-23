@@ -176,8 +176,9 @@ def get_nix_config(name: str | None = None) -> dict[str, str]:
 
 
 def _get_nix_log_args() -> list[str]:
-    # filter https://cache.nixos.org from acting as build-log substituters
-    # to avoid hammering it
+    # filter HTTP binary caches from acting as build-log substituters to avoid
+    # hammering cache.nixos.org, and because private caches may need credentials
+    # that only the nix daemon can read
     substituters = get_nix_config("substituters").get("substituters")
     if substituters is None:
         return []
@@ -185,7 +186,7 @@ def _get_nix_log_args() -> list[str]:
         "--option",
         "substituters",
         " ".join(
-            i for i in substituters.split() if i and i != "https://cache.nixos.org"
+            i for i in substituters.split() if not i.startswith(("http://", "https://"))
         ),
     ]
 
