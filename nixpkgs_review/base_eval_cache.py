@@ -562,6 +562,18 @@ def prune_cache(cache_dir: Path, max_entries: int) -> list[Path]:
     """Only evict idle entries that are still as old as the scan observed."""
     if max_entries < 1:
         return []
+    # Serialize scans after releasing the evaluation locks. Otherwise a stale
+    # scan can lock an entry just touched by a waiter, causing the waiter's
+    # own nonblocking prune to skip it before the stale scan backs off too.
+    with (
+        contextlib.suppress(OSError),
+        _key_lock(cache_dir / f"{_CACHE_PREFIX}prune", fcntl.LOCK_EX),
+    ):
+        return _prune_idle_entries(cache_dir, max_entries)
+    return []
+
+
+def _prune_idle_entries(cache_dir: Path, max_entries: int) -> list[Path]:
     entries = sorted(_scan_cache_entries(cache_dir))
     removed: list[Path] = []
     for mtime, digest, entry in entries[:-max_entries]:
@@ -574,14 +586,11 @@ def prune_cache(cache_dir: Path, max_entries: int) -> list[Path]:
             _key_lock(pin, fcntl.LOCK_EX | fcntl.LOCK_NB),
             _key_lock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB),
         ):
-            # Another pruner may have removed this entry since the scan.
-            # Clean up any lock files we just recreated in that case too.
-            with contextlib.suppress(FileNotFoundError):
-                current = entry.lstat()
-                if current.st_mtime_ns != mtime or not stat.S_ISREG(current.st_mode):
-                    continue
-                entry.unlink()
-                removed.append(entry)
+            current = entry.lstat()
+            if current.st_mtime_ns != mtime or not stat.S_ISREG(current.st_mode):
+                continue
+            entry.unlink()
+            removed.append(entry)
             lock.unlink()
             pin.unlink()
     return removed
