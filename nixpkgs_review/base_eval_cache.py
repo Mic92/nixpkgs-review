@@ -469,9 +469,9 @@ def write_cache_entry_atomic(
     cache_dir.mkdir(parents=True, exist_ok=True)
     # A literal "foo.bar" and nested foo.bar flatten to the same attr_path.
     # differences() keeps the last record, so each list must retain its order.
-    payload_bytes = json.dumps(
-        packages, sort_keys=True, separators=(",", ":")
-    ).encode("utf-8")
+    payload_bytes = json.dumps(packages, sort_keys=True, separators=(",", ":")).encode(
+        "utf-8"
+    )
     header = {
         "schema_version": CACHE_SCHEMA_VERSION,
         "status": "complete",
