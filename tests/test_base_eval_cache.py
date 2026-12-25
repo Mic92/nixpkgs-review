@@ -310,7 +310,10 @@ def test_cache_key_invalidation_overlays_env_and_tools(
     cfg_np, _ = _make_config(
         tmp_path, _ConfigSpec(extra_nix_path=f"extra={tmp_path / 'foo'}")
     )
-    for unsupported in (cfg_ov, cfg_np):
+    dynamic, _ = _make_config(
+        tmp_path, _ConfigSpec(pkgs="${builtins.getEnv ''PKG_SET''}")
+    )
+    for unsupported in (cfg_ov, cfg_np, dynamic):
         assert (
             build_cache_key(
                 BaseEvalCacheKeyInputs(

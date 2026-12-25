@@ -312,6 +312,12 @@ def build_cache_key(inputs: BaseEvalCacheKeyInputs) -> BaseEvalCacheKey | None:
     if any(not is_full_commit_sha(rev) for rev in inputs.included_pr_revs):
         return None
 
+    # --pkgs is interpolated into the evaluator expression. Only cache
+    # static attribute selectors, whose meaning is independent of the caller.
+    pkgs = inputs.build_config.pkgs
+    if pkgs is not None and not re.fullmatch(r"[a-zA-Z_][a-zA-Z0-9_'-]*", pkgs):
+        return None
+
     config_sha = _config_digest(inputs)
     if config_sha is None or not _standard_nix_path(inputs):
         return None
