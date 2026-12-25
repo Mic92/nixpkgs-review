@@ -16,6 +16,14 @@ from typing import TYPE_CHECKING, Any, Final, cast
 from urllib.error import URLError
 
 from . import git, http_requests
+from .base_eval_cache import (
+    BaseEvalCacheConfig,
+    BaseEvalCacheKeyInputs,
+    base_eval_cache_config_from_args,
+    build_cache_key,
+    get_or_compute_base_packages,
+    is_full_commit_sha,
+)
 from .builddir import Builddir
 from .errors import NixpkgsReviewError
 from .github import GithubClient, GitHubPullRequest, github_repo_from_remote
@@ -95,6 +103,7 @@ class ReviewConfig:
     show_logs: bool = False
     show_pr_info: bool = True
     included_prs: list[int] = field(default_factory=list)
+    base_eval_cache: BaseEvalCacheConfig = field(default_factory=BaseEvalCacheConfig)
 
 
 def _prefix_with_pkgs(packages: set[str], pkgs: str | None) -> set[str]:
@@ -450,9 +459,8 @@ class Review:
 
         print("Local evaluation for computing rebuilds")
 
-        base_packages: dict[System, list[Package]] = list_packages(
-            self.build_config,
-            self.systems,
+        base_packages: dict[System, list[Package]] = self._list_base_packages(
+            base_commit
         )
 
         if head_commit is None:
@@ -490,6 +498,88 @@ class Review:
             self.git_checkout(base_commit)
 
         return self.build(changed_attrs, self.shell_options.build_args)
+
+    def _resolve_base_rev(self, base_commit: str) -> str | None:
+        if is_full_commit_sha(base_commit):
+            return base_commit.lower()
+        try:
+            resolved = git.verify_commit_hash(f"{base_commit}^{{commit}}")
+        except NixpkgsReviewError:
+            return None
+        return resolved.lower() if is_full_commit_sha(resolved) else None
+
+    def _list_base_packages(self, base_commit: str) -> dict[System, list[Package]]:
+        cache_config = self.review_config.base_eval_cache
+        if not cache_config.enabled or cache_config.max_entries < 1:
+            return list_packages(self.build_config, self.systems, check_meta=False)
+
+        base_rev = self._resolve_base_rev(base_commit)
+        if base_rev is None:
+            return list_packages(self.build_config, self.systems, check_meta=False)
+
+        if self.review_config.included_prs:
+            if self._included_pr_revs is None or len(self._included_pr_revs) != len(
+                self.review_config.included_prs
+            ):
+                return list_packages(self.build_config, self.systems, check_meta=False)
+            included_pr_revs = list(self._included_pr_revs)
+        else:
+            included_pr_revs = []
+
+        # PackageFilter regex/skip filters are applied downstream in
+        # filter_packages_per_system(), so base list_packages output depends
+        # only on build_config.pkgs and the full evaluation inputs below.
+        key = build_cache_key(
+            BaseEvalCacheKeyInputs(
+                base_rev=base_rev,
+                included_pr_revs=included_pr_revs,
+                systems=self.systems,
+                build_config=self.build_config,
+                extra_nixpkgs_config=self.review_config.extra_nixpkgs_config,
+                check_meta=False,
+                worktree_dir=self.builddir.worktree_dir,
+            )
+        )
+
+        def _evaluate() -> dict[
+            System, list[tuple[str, str, str, str | None, str | None]]
+        ]:
+            live = list_packages(self.build_config, self.systems, check_meta=False)
+            return {
+                system: [
+                    (p.pname, p.version, p.attr_path, p.store_path, p.position)
+                    for p in pkgs
+                ]
+                for system, pkgs in live.items()
+            }
+
+        result = get_or_compute_base_packages(
+            cache_config=cache_config,
+            key=key,
+            systems=self.systems,
+            evaluator=_evaluate,
+            on_wait=lambda digest: info(
+                f"Waiting for concurrent base package evaluation ({digest[:12]})..."
+            ),
+        )
+        if result.status == "hit" and result.cache_key is not None:
+            info(f"Using cached base package evaluation ({result.cache_key[:12]})")
+        elif result.status == "miss" and result.cache_key is not None:
+            info(f"Cached base package evaluation ({result.cache_key[:12]})")
+
+        return {
+            system: [
+                Package(
+                    pname=pname,
+                    version=version,
+                    attr_path=attr_path,
+                    store_path=store_path,
+                    position=position,
+                )
+                for pname, version, attr_path, store_path, position in pkgs
+            ]
+            for system, pkgs in result.packages.items()
+        }
 
     def git_worktree(self, commit: str) -> None:
         # Prune stale worktree metadata in case the cache directory was
@@ -1048,6 +1138,7 @@ def _review_from_args(
             extra_nixpkgs_config=args.extra_nixpkgs_config,
             systems=args.systems.split(" "),
             eval_type="local",
+            base_eval_cache=base_eval_cache_config_from_args(args),
         ),
         shell_options=ShellOptions(
             no_shell=args.no_shell,

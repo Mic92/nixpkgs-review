@@ -6,6 +6,7 @@ from contextlib import ExitStack
 from typing import TYPE_CHECKING, Any
 
 from nixpkgs_review.allow import AllowedFeatures
+from nixpkgs_review.base_eval_cache import base_eval_cache_config_from_args
 from nixpkgs_review.builddir import Builddir
 from nixpkgs_review.buildenv import Buildenv
 from nixpkgs_review.errors import NixpkgsReviewError
@@ -130,6 +131,7 @@ def pr_command(args: argparse.Namespace) -> str:
                         show_logs=not args.no_logs,
                         show_pr_info=not args.no_pr_info,
                         included_prs=[p for p in included_prs if p != pr],
+                        base_eval_cache=base_eval_cache_config_from_args(args),
                     ),
                     shell_options=ShellOptions(
                         no_shell=args.no_shell,
