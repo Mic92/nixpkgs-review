@@ -11,6 +11,7 @@ from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Literal
 
 from .github import DEFAULT_GITHUB_REPO, pr_url
+from .nix import Attr
 from .utils import (
     PackageFilter,
     System,
@@ -26,7 +27,6 @@ if TYPE_CHECKING:
     from collections.abc import Callable
     from pathlib import Path
 
-    from .nix import Attr
 
 # https://github.com/orgs/community/discussions/27190
 MAX_GITHUB_COMMENT_LENGTH = 65536
@@ -258,26 +258,6 @@ def write_error_logs(
             fut.result()
 
 
-def _verify_build_outputs(
-    attrs_per_system: dict[str, list[Attr]],
-    *,
-    max_workers: int | None = 1,
-) -> None:
-    """Run `nix store verify` for all attrs in parallel.
-
-    Attr.was_build() caches its result, so SystemReport does not run it again.
-    """
-    attrs = [
-        attr
-        for attrs in attrs_per_system.values()
-        for attr in attrs
-        if attr.exists and not attr.broken and not attr.blacklisted
-    ]
-    with ThreadPoolExecutor(max_workers=max_workers) as pool:
-        for fut in [pool.submit(attr.was_build) for attr in attrs]:
-            fut.result()
-
-
 def _serialize_attrs(attrs: list[Attr]) -> list[dict[str, Any]]:
     return [a.serialize() for a in attrs]
 
@@ -373,7 +353,15 @@ class Report:
             else None
         )
 
-        _verify_build_outputs(attrs_per_system, max_workers=self.max_workers)
+        Attr.verify_builds(
+            (
+                attr
+                for attrs in attrs_per_system.values()
+                for attr in attrs
+                if attr.exists and not attr.broken and not attr.blacklisted
+            ),
+            max_workers=self.max_workers,
+        )
 
         reports: dict[System, SystemReport] = {}
         for system, attrs in attrs_per_system.items():
