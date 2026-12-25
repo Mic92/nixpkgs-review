@@ -884,6 +884,7 @@ def list_packages(
     ]
     info("$ " + shlex.join(cmd))
     packages: dict[System, list[Package]] = {system: [] for system in systems}
+    missing_systems = systems.copy()
     # keep nix-env -A semantics: attr paths are relative to <nixpkgs>
     prefix = [build_config.pkgs] if build_config.pkgs else []
     # Per-attribute eval errors also end up on stderr, thousands of them for
@@ -899,12 +900,15 @@ def list_packages(
             job = json.loads(line)
             if "error" in job:
                 # Ordinary package refusals (broken packages, aliases, etc.)
-                # are expected. A failure at the root or a system loses a
-                # whole inventory, even when nix-eval-jobs exits successfully.
-                if job.get("fatal") or len(job.get("attrPath") or []) < 2:
+                # are expected below <system>.packages. A failure at or
+                # above that root loses an entire inventory.
+                if job.get("fatal") or len(job.get("attrPath") or []) < 3:
                     listing_error = job["error"]
                 continue
-            system, *attr = job["attrPath"]
+            system, kind, *attr = job["attrPath"]
+            if kind == "present":
+                missing_systems.discard(system)
+                continue
             pname, version = _parse_drv_name(job["name"])
             packages[system].append(
                 Package(
@@ -924,6 +928,9 @@ def list_packages(
             raise NixpkgsReviewError(msg)
         if listing_error is not None:
             msg = f"Failed to list packages: {listing_error}"
+            raise NixpkgsReviewError(msg)
+        if missing_systems:
+            msg = f"Failed to list packages: missing system output for {', '.join(sorted(missing_systems))}"
             raise NixpkgsReviewError(msg)
     return packages
 

@@ -307,9 +307,9 @@ def _collect_nix_env() -> dict[str, Any]:
 
 def build_cache_key(inputs: BaseEvalCacheKeyInputs) -> BaseEvalCacheKey | None:
     """Build the strict composite cache key, or return None if inputs cannot be fingerprinted."""
-    if not is_full_commit_sha(inputs.base_rev):
-        return None
-    if any(not is_full_commit_sha(rev) for rev in inputs.included_pr_revs):
+    if not is_full_commit_sha(inputs.base_rev) or any(
+        not is_full_commit_sha(rev) for rev in inputs.included_pr_revs
+    ):
         return None
 
     # --pkgs is interpolated into the evaluator expression. Only cache
@@ -545,23 +545,32 @@ def _key_lock(
             os.close(fd)
 
 
-_ENTRY_NAME = re.compile(
-    re.escape(_CACHE_PREFIX) + r"([0-9a-f]{64})" + re.escape(CACHE_FILE_SUFFIX)
+_CACHE_NAME = re.compile(
+    re.escape(_CACHE_PREFIX)
+    + r"([0-9a-f]{64})("
+    + "|".join(map(re.escape, (CACHE_FILE_SUFFIX, LOCK_FILE_SUFFIX, ".pin")))
+    + ")"
 )
 
 
-def _scan_cache_entries(cache_dir: Path) -> list[tuple[int, str, Path]]:
-    entries: list[tuple[int, str, Path]] = []
+def _scan_cache_entries(cache_dir: Path) -> tuple[dict[str, int], set[str]]:
+    """Return entry mtimes and keys with locks but no published entry."""
+    entries: dict[str, int] = {}
+    locks: set[str] = set()
     with contextlib.suppress(OSError), os.scandir(cache_dir) as it:
         for entry in it:
-            match = _ENTRY_NAME.fullmatch(entry.name)
+            match = _CACHE_NAME.fullmatch(entry.name)
             if match is None:
                 continue
+            digest, suffix = match.groups()
             with contextlib.suppress(OSError):
-                st = entry.stat(follow_symlinks=False)
-                if stat.S_ISREG(st.st_mode):
-                    entries.append((st.st_mtime_ns, match[1], Path(entry.path)))
-    return entries
+                if not entry.is_file(follow_symlinks=False):
+                    continue
+                if suffix == CACHE_FILE_SUFFIX:
+                    entries[digest] = entry.stat(follow_symlinks=False).st_mtime_ns
+                else:
+                    locks.add(digest)
+    return entries, locks - entries.keys()
 
 
 def prune_cache(cache_dir: Path, max_entries: int) -> list[Path]:
@@ -580,9 +589,11 @@ def prune_cache(cache_dir: Path, max_entries: int) -> list[Path]:
 
 
 def _prune_idle_entries(cache_dir: Path, max_entries: int) -> list[Path]:
-    entries = sorted(_scan_cache_entries(cache_dir))
+    entries, orphans = _scan_cache_entries(cache_dir)
+    expired = sorted(entries, key=entries.__getitem__)[:-max_entries]
     removed: list[Path] = []
-    for mtime, digest, entry in entries[:-max_entries]:
+    for digest in [*expired, *orphans]:
+        entry = cache_entry_path(cache_dir, digest)
         lock = cache_lock_path(cache_dir, digest)
         pin = lock.with_suffix(".pin")
         # A shared pin spans both waiting for the evaluator and reading its
@@ -592,11 +603,20 @@ def _prune_idle_entries(cache_dir: Path, max_entries: int) -> list[Path]:
             _key_lock(pin, fcntl.LOCK_EX | fcntl.LOCK_NB),
             _key_lock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB),
         ):
-            current = entry.lstat()
-            if current.st_mtime_ns != mtime or not stat.S_ISREG(current.st_mode):
-                continue
-            entry.unlink()
-            removed.append(entry)
+            try:
+                current = entry.lstat()
+            except FileNotFoundError:
+                # An interrupted or failed evaluator can leave only its locks.
+                pass
+            else:
+                # A writer may have published since the scan, even for a key
+                # that appeared orphaned. Only evict the observed old entry.
+                if entries.get(digest) != current.st_mtime_ns or not stat.S_ISREG(
+                    current.st_mode
+                ):
+                    continue
+                entry.unlink()
+                removed.append(entry)
             lock.unlink()
             pin.unlink()
     return removed
@@ -635,6 +655,9 @@ def get_or_compute_base_packages(
     with contextlib.ExitStack() as stack:
         try:
             cache_dir.mkdir(parents=True, exist_ok=True)
+            # ExitStack unwinds in reverse order. Prune after releasing both
+            # locks, including when evaluation or publication raises.
+            stack.callback(prune_cache, cache_dir, cache_config.max_entries)
             lock_file = cache_lock_path(cache_dir, key.digest)
             stack.enter_context(_key_lock(lock_file.with_suffix(".pin"), fcntl.LOCK_SH))
             stack.enter_context(
@@ -674,7 +697,4 @@ def get_or_compute_base_packages(
                 )
             status = "miss"
 
-    # Pruning after releasing our pin lets the last waiter bring the cache
-    # back under its cap even if every candidate was busy during an earlier scan.
-    prune_cache(cache_dir, cache_config.max_entries)
     return BaseEvalCacheResult(status=status, cache_key=key.digest, packages=packages)

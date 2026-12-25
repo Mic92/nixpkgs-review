@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import concurrent.futures
+import fcntl
 import gzip
 import hashlib
 import json
@@ -476,6 +477,8 @@ def test_system_error_does_not_publish_an_empty_inventory(
         with pytest.raises(NixpkgsReviewError, match="system unavailable"):
             _review_tiny_tree(review, '{ system, config }: throw "system unavailable"')
         assert not list((tmp_path / "cache").glob(f"*{CACHE_FILE_SUFFIX}"))
+        assert not list((tmp_path / "cache").glob("*.lock"))
+        assert not list((tmp_path / "cache").glob("*.pin"))
         with patch(
             "nixpkgs_review.review.list_packages", wraps=real_list_packages
         ) as listing:
@@ -486,6 +489,75 @@ def test_system_error_does_not_publish_an_empty_inventory(
                 True,
                 True,
             ]
+
+
+def test_silent_system_omission_fails_before_diff_and_is_not_cached(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("NIXPKGS_REVIEW_CACHE_DIR", str(tmp_path))
+    monkeypatch.setenv("NIXPKGS_CONFIG", str(tmp_path / "config.nix"))
+    key = BaseEvalCacheKey("a" * 64)
+    with Builddir("tiny") as builddir:
+        review = _tiny_review(tmp_path, builddir, "{}")
+        review.systems = {"x86_64-linux", "aarch64-linux"}
+        job = {"name": "pkg-1", "outputs": {"out": "/nix/store/pkg"}}
+        proc = MagicMock()
+        proc.stdout = [
+            json.dumps(job | {"attrPath": ["x86_64-linux", "present"]}),
+            json.dumps(job | {"attrPath": ["x86_64-linux", "packages", "pkg"]}),
+        ]
+        proc.wait.return_value = 0
+        with (
+            patch("nixpkgs_review.review.build_cache_key", return_value=key),
+            patch("subprocess.Popen") as popen,
+            patch.object(review, "git_worktree"),
+            patch.object(review, "git_merge") as merge,
+        ):
+            popen.return_value.__enter__.return_value = proc
+            with pytest.raises(NixpkgsReviewError, match="aarch64-linux"):
+                review.build_commit(_SHA_A, _SHA_B)
+            merge.assert_not_called()
+            assert not cache_entry_path(tmp_path / "cache", key.digest).exists()
+
+
+def test_empty_system_and_marker_named_packages_survive_cache_hit(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("NIXPKGS_REVIEW_CACHE_DIR", str(tmp_path))
+    monkeypatch.setenv("NIXPKGS_CONFIG", str(tmp_path / "config.nix"))
+    with Builddir("tiny") as builddir:
+        review = _tiny_review(tmp_path, builddir, "{}")
+        review.systems = {"x86_64-linux", "aarch64-linux"}
+        tree = builddir.worktree_dir / "default.nix"
+        base = """{ system, config }: let
+              pkg = derivation { inherit system; name = "pkg-1"; builder = "/bin/sh"; };
+            in {
+              lib.recurseIntoAttrs = x: x // { recurseForDerivations = true; };
+            } // (if system == "aarch64-linux" then {} else {
+              present = pkg;
+              packages = pkg;
+              bad = throw "ordinary per-package error";
+            })"""
+        merged = base.replace("pkg-1", "pkg-2")
+        with (
+            patch.object(
+                review, "git_worktree", side_effect=lambda _: tree.write_text(base)
+            ),
+            patch.object(
+                review, "git_merge", side_effect=lambda _: tree.write_text(merged)
+            ),
+            patch.object(review, "build", return_value={}) as build,
+            patch(
+                "nixpkgs_review.review.list_packages", wraps=real_list_packages
+            ) as listing,
+        ):
+            for _ in range(2):
+                review.build_commit(_SHA_A, _SHA_B)
+                assert build.call_args.args[0] == {
+                    "aarch64-linux": set(),
+                    "x86_64-linux": {"packages", "present"},
+                }
+            assert listing.call_count == 3
 
 
 def test_pr_no_shell_reports_inventory_failure(
@@ -630,10 +702,17 @@ def test_interrupted_writer_cleans_up_temp_files(
     monkeypatch.setattr(Path, "replace", _boom)
 
     with pytest.raises(KeyboardInterrupt):
-        write_cache_entry_atomic(cache_dir, key, _sample_packages())
+        get_or_compute_base_packages(
+            cache_config=BaseEvalCacheConfig(enabled=True, cache_dir=cache_dir),
+            key=key,
+            systems={"x86_64-linux"},
+            evaluator=_sample_packages,
+        )
 
     assert not cache_entry_path(cache_dir, key.digest).exists()
     assert not list(cache_dir.glob("*.tmp"))
+    assert not list(cache_dir.glob("*.lock"))
+    assert not list(cache_dir.glob("*.pin"))
 
 
 def test_lru_eviction_updates_mtime_on_hit(tmp_path: Path) -> None:
@@ -674,13 +753,50 @@ def test_lru_eviction_updates_mtime_on_hit(tmp_path: Path) -> None:
 def test_pruning_preserves_unrelated_files(tmp_path: Path) -> None:
     key = BaseEvalCacheKey("f" * 64)
     for name in ("report", "0" * 64):
-        for suffix in (".jsonl.gz", ".lock"):
+        for suffix in (".jsonl.gz", ".lock", ".pin"):
             (tmp_path / (name + suffix)).write_text("unrelated")
     cache_entry_path(tmp_path, "1" * 64).symlink_to(tmp_path / "report.jsonl.gz")
     unrelated = list(tmp_path.iterdir())
     write_cache_entry_atomic(tmp_path, key, _sample_packages())
     assert prune_cache(tmp_path, max_entries=1) == []
     assert all(path.read_text() == "unrelated" for path in unrelated)
+
+
+def test_prune_reclaims_only_idle_orphan_locks(tmp_path: Path) -> None:
+    lock = cache_lock_path(tmp_path, "a" * 64)
+    pin = lock.with_suffix(".pin")
+    lock.touch()
+    cache_lock_path(tmp_path, "b" * 64).touch()
+    cache_lock_path(tmp_path, "c" * 64).with_suffix(".pin").touch()
+    with pin.open("w") as waiter:
+        fcntl.flock(waiter, fcntl.LOCK_SH)
+        assert prune_cache(tmp_path, max_entries=2) == []
+        assert list(tmp_path.glob("*.lock")) == [lock]
+        assert list(tmp_path.glob("*.pin")) == [pin]
+        assert os.path.samestat(pin.stat(), os.fstat(waiter.fileno()))
+    assert prune_cache(tmp_path, max_entries=2) == []
+    assert not lock.exists()
+    assert not pin.exists()
+
+
+def test_prune_rechecks_apparent_orphan_after_publication(tmp_path: Path) -> None:
+    key = BaseEvalCacheKey("b" * 64)
+    lock = cache_lock_path(tmp_path, key.digest)
+    pin = lock.with_suffix(".pin")
+    lock.touch()
+    pin.touch()
+    packages = _sample_packages()
+    write_cache_entry_atomic(tmp_path, key, packages)
+    # The scan saw only the locks. The writer published before the pruner
+    # could acquire the exclusive pin.
+    with patch(
+        "nixpkgs_review.base_eval_cache._scan_cache_entries",
+        return_value=({}, {key.digest}),
+    ):
+        assert prune_cache(tmp_path, max_entries=1) == []
+    assert lock.exists()
+    assert pin.exists()
+    assert read_cache_entry(tmp_path, key, set(packages)) == ("hit", packages)
 
 
 def test_pruning_cannot_evict_a_waiters_result(tmp_path: Path) -> None:
@@ -815,6 +931,8 @@ def test_evaluator_oserror_not_swallowed_or_retried(tmp_path: Path) -> None:
             evaluator=_failing_eval,
         )
     assert calls == 1
+    assert not list(cache_dir.glob("*.lock"))
+    assert not list(cache_dir.glob("*.pin"))
 
 
 def test_singleflight_multithread_runs_evaluator_once(tmp_path: Path) -> None:
