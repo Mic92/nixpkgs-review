@@ -894,11 +894,15 @@ def list_packages(
         subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=stderr, text=True) as proc,
     ):
         assert proc.stdout is not None
+        listing_error = None
         for line in proc.stdout:
             job = json.loads(line)
-            # aliases that throw, meta.broken/unfree refusals, ...: nix-env
-            # skipped those silently as well
             if "error" in job:
+                # Ordinary package refusals (broken packages, aliases, etc.)
+                # are expected. A failure at the root or a system loses a
+                # whole inventory, even when nix-eval-jobs exits successfully.
+                if job.get("fatal") or len(job.get("attrPath") or []) < 2:
+                    listing_error = job["error"]
                 continue
             system, *attr = job["attrPath"]
             pname, version = _parse_drv_name(job["name"])
@@ -917,6 +921,9 @@ def list_packages(
             msg = (
                 f"Failed to list packages: nix-eval-jobs exited with {proc.returncode}"
             )
+            raise NixpkgsReviewError(msg)
+        if listing_error is not None:
+            msg = f"Failed to list packages: {listing_error}"
             raise NixpkgsReviewError(msg)
     return packages
 

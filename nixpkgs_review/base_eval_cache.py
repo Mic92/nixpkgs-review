@@ -1,15 +1,13 @@
 """Native `branch_rev`-keyed cache for base `list_packages` evaluations.
 
-Uses a strict composite SHA-256 key over every input that affects
-`list_packages(..., check_meta=False)`, per-key POSIX `flock` singleflight
-deduplication, atomic temp-file writes with SHA-256 payload verification, and
-bounded LRU eviction.
+Opt in only for revisions whose inventory is independent of temporary
+worktree paths and other ambient inputs. Dynamic user configuration always
+bypasses the cache.
 """
 
 from __future__ import annotations
 
 import contextlib
-import errno
 import fcntl
 import functools
 import gzip
@@ -18,13 +16,16 @@ import json
 import os
 import re
 import shutil
+import stat
 import subprocess
 import tempfile
+import zlib
 from dataclasses import dataclass
 from importlib import metadata
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Final
 
+from .buildenv import render_nixpkgs_config
 from .utils import ROOT, System, current_system, warn
 
 if TYPE_CHECKING:
@@ -33,7 +34,8 @@ if TYPE_CHECKING:
 
     from .nix import BuildConfig
 
-CACHE_SCHEMA_VERSION: Final[int] = 1
+CACHE_SCHEMA_VERSION: Final[int] = 3
+_CACHE_PREFIX: Final = f"nixpkgs-review-base-v{CACHE_SCHEMA_VERSION}-"
 DEFAULT_MAX_ENTRIES: Final[int] = 16
 CACHE_FILE_SUFFIX: Final[str] = ".jsonl.gz"
 LOCK_FILE_SUFFIX: Final[str] = ".lock"
@@ -47,14 +49,14 @@ _TRUTHY_ENV_VALUES: Final[frozenset[str]] = frozenset({"1", "true", "yes", "on"}
 class BaseEvalCacheConfig:
     """Configuration for the base `list_packages` evaluation cache."""
 
-    enabled: bool = True
+    enabled: bool = False
     cache_dir: Path | None = None
     max_entries: int = DEFAULT_MAX_ENTRIES
 
 
 @dataclass(frozen=True)
 class BaseEvalCacheKeyInputs:
-    """All inputs that determine the output of `list_packages`."""
+    """Revision and configuration for a local base listing."""
 
     base_rev: str
     included_pr_revs: list[str]
@@ -67,10 +69,9 @@ class BaseEvalCacheKeyInputs:
 
 @dataclass(frozen=True)
 class BaseEvalCacheKey:
-    """Canonical key digest and structured metadata for a cached base evaluation."""
+    """Only the digest may leave the key builder. Inputs can contain secrets."""
 
     digest: str
-    material: dict[str, Any]
 
 
 @dataclass(frozen=True)
@@ -108,13 +109,19 @@ def base_eval_cache_config_from_args(args: argparse.Namespace) -> BaseEvalCacheC
         "NIXPKGS_REVIEW_NO_BASE_EVAL_CACHE"
     )
     raw_dir = getattr(args, "base_eval_cache_dir", None)
+    requested = (
+        bool(getattr(args, "base_eval_cache", False))
+        or raw_dir is not None
+        or env_flag_enabled("NIXPKGS_REVIEW_BASE_EVAL_CACHE")
+        or bool(os.environ.get("NIXPKGS_REVIEW_BASE_EVAL_CACHE_DIR"))
+    )
     cache_dir = Path(raw_dir).expanduser().absolute() if raw_dir is not None else None
     raw_max = getattr(args, "base_eval_cache_max_entries", None)
     max_entries = (
         max(0, int(raw_max)) if raw_max is not None else default_max_entries_from_env()
     )
     return BaseEvalCacheConfig(
-        enabled=not disabled,
+        enabled=requested and not disabled,
         cache_dir=cache_dir,
         max_entries=max_entries,
     )
@@ -208,57 +215,79 @@ def _nixpkgs_review_version() -> str:
         return "0.0.0"
 
 
-def _fingerprint_overlay_path(path: Path) -> dict[str, Any]:
-    if not path.exists() and not path.is_symlink():
-        return {"kind": "missing"}
-    if path.is_symlink():
-        return {"kind": "symlink", "target": str(path.readlink())}
-    if path.is_file():
-        return {"kind": "file", "sha256": _sha256_file(path)}
-    if path.is_dir():
-        entries: list[list[str | None]] = []
-        for root, dirs, files in os.walk(path, followlinks=False):
-            dirs.sort()
-            files.sort()
-            root_path = Path(root)
-            rel_root = root_path.relative_to(path)
-            for d in dirs:
-                d_path = root_path / d
-                rel = (rel_root / d).as_posix()
-                if d_path.is_symlink():
-                    entries.append([rel, "symlink", str(d_path.readlink())])
-                else:
-                    entries.append([rel, "dir", None])
-            for f in files:
-                f_path = root_path / f
-                rel = (rel_root / f).as_posix()
-                if f_path.is_symlink():
-                    entries.append([rel, "symlink", str(f_path.readlink())])
-                else:
-                    entries.append([rel, "file", _sha256_file(f_path)])
-        return {"kind": "dir", "entries": entries}
-    return {"kind": "other"}
+# Accept a small literal subset rather than trying to detect every way a
+# Nix expression can import a file or read an environment variable.
+_LITERAL_CONFIG = re.compile(
+    r"\{\s*(?:[a-zA-Z_][a-zA-Z0-9_-]*\s*=\s*(?:true|false|null|[0-9]+)\s*;\s*)*\}\s*"
+)
 
 
-def _normalize_nix_path(nix_path: str, worktree_dir: Path | None) -> list[list[Any]]:
-    resolved_worktree = worktree_dir.resolve() if worktree_dir is not None else None
-    normalized: list[list[Any]] = []
-    for token in nix_path.split():
-        key, sep, value = token.partition("=")
-        if sep and key == "nixpkgs" and resolved_worktree is not None:
+def _config_digest(inputs: BaseEvalCacheKeyInputs) -> str | None:
+    extra = inputs.extra_nixpkgs_config
+    if not _LITERAL_CONFIG.fullmatch(extra):
+        return None
+    config = inputs.build_config.nixpkgs_config
+    try:
+        if not config.samefile(os.environ["NIXPKGS_CONFIG"]):
+            return None
+        content = config.read_bytes()
+        rendered = render_nixpkgs_config(
+            allow_aliases=inputs.build_config.allow.aliases, extra_nixpkgs_config=extra
+        )
+        if content != rendered.encode() and not _LITERAL_CONFIG.fullmatch(
+            content.decode()
+        ):
+            return None
+    except (KeyError, OSError, UnicodeDecodeError):
+        return None
+    return _sha256_bytes(content)
+
+
+def _standard_nix_path(inputs: BaseEvalCacheKeyInputs) -> bool:
+    """Only normalize Builddir's own worktree and empty overlay directory."""
+    config = inputs.build_config
+    if any(name in {"nix-path", "extra-nix-path"} for name, _ in config.options):
+        return False
+    match config.nix_path.split():
+        case [root, overlays] if (
+            root == f"nixpkgs={inputs.worktree_dir}"
+            and overlays.startswith("nixpkgs-overlays=")
+        ):
+            path = Path(overlays.removeprefix("nixpkgs-overlays="))
             try:
-                if Path(value).resolve() == resolved_worktree:
-                    normalized.append(["nixpkgs", "<worktree>"])
-                    continue
+                return (
+                    path.is_absolute()
+                    and not path.is_symlink()
+                    and not any(path.iterdir())
+                )
             except OSError:
-                pass
-        if sep and key == "nixpkgs-overlays":
-            normalized.append(
-                ["nixpkgs-overlays", _fingerprint_overlay_path(Path(value))]
-            )
-            continue
-        normalized.append(["raw", token])
-    return normalized
+                return False
+        case _:
+            return False
+
+
+def _nix_settings_digest() -> str | None:
+    # Read effective settings each time, including nix.conf and its includes.
+    # The evaluator explicitly overrides nix-path, checked separately above.
+    try:
+        result = subprocess.run(
+            [
+                "nix",
+                "--extra-experimental-features",
+                "nix-command",
+                "--nix-path",
+                "",
+                "config",
+                "show",
+                "--json",
+            ],
+            capture_output=True,
+            check=True,
+        )
+    except (OSError, subprocess.CalledProcessError):
+        warn("Could not read effective Nix settings. Skipping base evaluation cache.")
+        return None
+    return _sha256_bytes(result.stdout)
 
 
 def _collect_nix_env() -> dict[str, Any]:
@@ -283,18 +312,11 @@ def build_cache_key(inputs: BaseEvalCacheKeyInputs) -> BaseEvalCacheKey | None:
     if any(not is_full_commit_sha(rev) for rev in inputs.included_pr_revs):
         return None
 
-    env_nixpkgs_config = os.environ.get("NIXPKGS_CONFIG")
-    effective_config_path = (
-        Path(env_nixpkgs_config)
-        if env_nixpkgs_config
-        else inputs.build_config.nixpkgs_config
-    )
-    effective_config_sha = _sha256_file(effective_config_path)
-    if effective_config_sha is None:
+    config_sha = _config_digest(inputs)
+    if config_sha is None or not _standard_nix_path(inputs):
         return None
-
-    build_config_sha = _sha256_file(inputs.build_config.nixpkgs_config)
-    if build_config_sha is None:
+    settings_sha = _nix_settings_digest()
+    if settings_sha is None:
         return None
 
     list_packages_nix_sha = _sha256_file(LIST_PACKAGES_NIX_PATH)
@@ -315,13 +337,12 @@ def build_cache_key(inputs: BaseEvalCacheKeyInputs) -> BaseEvalCacheKey | None:
             "url_literals": build_config.allow.url_literals,
         },
         "extra_nixpkgs_config": inputs.extra_nixpkgs_config,
-        "nixpkgs_config_sha256": effective_config_sha,
-        "build_config_nixpkgs_config_sha256": build_config_sha,
+        "nixpkgs_config_sha256": config_sha,
+        "nix_settings_sha256": settings_sha,
         "options": [list(pair) for pair in build_config.options],
         "store": build_config.store,
         "eval_store": build_config.eval_store,
         "host_system": current_system(),
-        "nix_path": _normalize_nix_path(build_config.nix_path, inputs.worktree_dir),
         "nix_env": _collect_nix_env(),
         "list_packages_nix_sha256": list_packages_nix_sha,
         "tools": {
@@ -333,15 +354,15 @@ def build_cache_key(inputs: BaseEvalCacheKeyInputs) -> BaseEvalCacheKey | None:
     canonical = json.dumps(material, sort_keys=True, separators=(",", ":")).encode(
         "utf-8"
     )
-    return BaseEvalCacheKey(digest=_sha256_bytes(canonical), material=material)
+    return BaseEvalCacheKey(digest=_sha256_bytes(canonical))
 
 
 def cache_entry_path(cache_dir: Path, key_digest: str) -> Path:
-    return cache_dir / f"{key_digest}{CACHE_FILE_SUFFIX}"
+    return cache_dir / f"{_CACHE_PREFIX}{key_digest}{CACHE_FILE_SUFFIX}"
 
 
 def cache_lock_path(cache_dir: Path, key_digest: str) -> Path:
-    return cache_dir / f"{key_digest}{LOCK_FILE_SUFFIX}"
+    return cache_dir / f"{_CACHE_PREFIX}{key_digest}{LOCK_FILE_SUFFIX}"
 
 
 def _validate_payload(
@@ -387,7 +408,6 @@ def _header_is_valid(
         header.get("schema_version") == CACHE_SCHEMA_VERSION
         and header.get("status") == "complete"
         and header.get("cache_key") == key.digest
-        and header.get("key_material") == key.material
         and isinstance(expected_payload_sha, str)
         and _sha256_bytes(payload_bytes) == expected_payload_sha
     )
@@ -413,7 +433,7 @@ def read_cache_entry(
             trailing = fh.read(1)
     except FileNotFoundError:
         return ("miss", None)
-    except (OSError, EOFError, gzip.BadGzipFile):
+    except (OSError, EOFError, zlib.error):
         return ("corrupt", None)
 
     header_bytes = header_line.rstrip(b"\r\n")
@@ -447,24 +467,15 @@ def write_cache_entry_atomic(
 ) -> Path:
     """Atomically write a verified, deterministic gzipped JSONL cache entry."""
     cache_dir.mkdir(parents=True, exist_ok=True)
-    serialized_packages = {
-        system: [
-            list(item)
-            for item in sorted(
-                pkgs,
-                key=lambda p: (p[2], p[3] or "", p[0], p[1], p[4] or ""),
-            )
-        ]
-        for system, pkgs in sorted(packages.items())
-    }
+    # A literal "foo.bar" and nested foo.bar flatten to the same attr_path.
+    # differences() keeps the last record, so each list must retain its order.
     payload_bytes = json.dumps(
-        serialized_packages, sort_keys=True, separators=(",", ":")
+        packages, sort_keys=True, separators=(",", ":")
     ).encode("utf-8")
     header = {
         "schema_version": CACHE_SCHEMA_VERSION,
         "status": "complete",
         "cache_key": key.digest,
-        "key_material": key.material,
         "payload_sha256": _sha256_bytes(payload_bytes),
     }
     header_bytes = json.dumps(header, sort_keys=True, separators=(",", ":")).encode(
@@ -497,129 +508,83 @@ def write_cache_entry_atomic(
     return target
 
 
-def _scan_cache_entries(cache_dir: Path) -> list[tuple[int, str, Path]]:
-    entries: list[tuple[int, str, Path]] = []
-    try:
-        with os.scandir(cache_dir) as it:
-            for entry in it:
-                if entry.name.startswith(".") or not entry.name.endswith(
-                    CACHE_FILE_SUFFIX
-                ):
-                    continue
-                with contextlib.suppress(FileNotFoundError):
-                    st = entry.stat(follow_symlinks=False)
-                    key_digest = entry.name.removesuffix(CACHE_FILE_SUFFIX)
-                    entries.append((st.st_mtime_ns, key_digest, Path(entry.path)))
-    except OSError:
-        return []
-    return entries
-
-
-def prune_cache(
-    cache_dir: Path, max_entries: int, *, keep_key: str | None = None
-) -> list[Path]:
-    """Evict least-recently-used entries (oldest mtime) beyond `max_entries`."""
-    if max_entries < 1:
-        return []
-    entries = _scan_cache_entries(cache_dir)
-    if len(entries) <= max_entries:
-        return []
-
-    # Sort oldest first; never evict the key we just wrote.
-    entries.sort(key=lambda item: (item[0], item[1]))
-    to_remove = len(entries) - max_entries
-    removed: list[Path] = []
-    for _mtime_ns, key_digest, entry_path in entries:
-        if len(removed) >= to_remove:
-            break
-        if keep_key is not None and key_digest == keep_key:
-            continue
-        try:
-            entry_path.unlink()
-        except OSError:
-            continue
-        removed.append(entry_path)
-        _try_unlink_idle_lock(cache_dir, key_digest)
-    return removed
-
-
-def _try_unlink_idle_lock(cache_dir: Path, key_digest: str) -> None:
-    """Remove an evicted entry's lock file only if no process holds it."""
-    lock_file = cache_lock_path(cache_dir, key_digest)
-    try:
-        fd = os.open(lock_file, os.O_RDWR)
-    except OSError:
-        return
-    try:
-        try:
-            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except OSError:
-            return
-        try:
-            st_fd = os.fstat(fd)
-            st_path = lock_file.stat()
-            if (
-                st_fd.st_ino == st_path.st_ino
-                and st_fd.st_dev == st_path.st_dev
-                and not cache_entry_path(cache_dir, key_digest).exists()
-            ):
-                lock_file.unlink(missing_ok=True)
-        except OSError:
-            pass
-    finally:
-        with contextlib.suppress(OSError):
-            fcntl.flock(fd, fcntl.LOCK_UN)
-        with contextlib.suppress(OSError):
-            os.close(fd)
-
-
 @contextlib.contextmanager
-def _singleflight_lock(
-    lock_path: Path,
+def _key_lock(
+    path: Path,
+    mode: int,
     *,
     on_wait: Callable[[], None] | None = None,
 ) -> Iterator[None]:
-    """Acquire an inode-verified exclusive POSIX flock on `lock_path`.
-
-    Verification prevents the classic unlinked-lockfile race when LRU pruning
-    cleans up idle lock files concurrently.
-    """
-    waited = False
+    """Retry if eviction removed this lock file while we waited for it."""
     while True:
-        fd = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o644)
+        fd = os.open(path, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
         try:
             try:
-                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            except OSError as exc:
-                if exc.errno not in (errno.EACCES, errno.EAGAIN):
+                fcntl.flock(fd, mode | fcntl.LOCK_NB)
+            except BlockingIOError:
+                if mode & fcntl.LOCK_NB:
                     raise
-                if not waited and on_wait is not None:
+                if on_wait is not None:
                     on_wait()
-                    waited = True
-                fcntl.flock(fd, fcntl.LOCK_EX)
-
-            st_fd = os.fstat(fd)
+                    on_wait = None
+                fcntl.flock(fd, mode)
             try:
-                st_path = lock_path.stat()
+                current = path.lstat()
             except FileNotFoundError:
-                os.close(fd)
                 continue
-            if st_fd.st_ino != st_path.st_ino or st_fd.st_dev != st_path.st_dev:
-                os.close(fd)
-                continue
-            break
-        except BaseException:
-            with contextlib.suppress(OSError):
-                os.close(fd)
-            raise
-
-    try:
-        yield
-    finally:
-        with contextlib.suppress(OSError):
-            fcntl.flock(fd, fcntl.LOCK_UN)
-        with contextlib.suppress(OSError):
+            if os.path.samestat(os.fstat(fd), current):
+                yield
+                return
+        finally:
             os.close(fd)
+
+
+_ENTRY_NAME = re.compile(
+    re.escape(_CACHE_PREFIX) + r"([0-9a-f]{64})" + re.escape(CACHE_FILE_SUFFIX)
+)
+
+
+def _scan_cache_entries(cache_dir: Path) -> list[tuple[int, str, Path]]:
+    entries: list[tuple[int, str, Path]] = []
+    with contextlib.suppress(OSError), os.scandir(cache_dir) as it:
+        for entry in it:
+            match = _ENTRY_NAME.fullmatch(entry.name)
+            if match is None:
+                continue
+            with contextlib.suppress(OSError):
+                st = entry.stat(follow_symlinks=False)
+                if stat.S_ISREG(st.st_mode):
+                    entries.append((st.st_mtime_ns, match[1], Path(entry.path)))
+    return entries
+
+
+def prune_cache(cache_dir: Path, max_entries: int) -> list[Path]:
+    """Only evict idle entries that are still as old as the scan observed."""
+    if max_entries < 1:
+        return []
+    entries = sorted(_scan_cache_entries(cache_dir))
+    removed: list[Path] = []
+    for mtime, digest, entry in entries[:-max_entries]:
+        lock = cache_lock_path(cache_dir, digest)
+        pin = lock.with_suffix(".pin")
+        # A shared pin spans both waiting for the evaluator and reading its
+        # result. An exclusive try-lock cannot steal the result at handoff.
+        with (
+            contextlib.suppress(OSError),
+            _key_lock(pin, fcntl.LOCK_EX | fcntl.LOCK_NB),
+            _key_lock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB),
+        ):
+            # Another pruner may have removed this entry since the scan.
+            # Clean up any lock files we just recreated in that case too.
+            with contextlib.suppress(FileNotFoundError):
+                current = entry.lstat()
+                if current.st_mtime_ns != mtime or not stat.S_ISREG(current.st_mode):
+                    continue
+                entry.unlink()
+                removed.append(entry)
+            lock.unlink()
+            pin.unlink()
+    return removed
 
 
 def get_or_compute_base_packages(
@@ -656,9 +621,11 @@ def get_or_compute_base_packages(
         try:
             cache_dir.mkdir(parents=True, exist_ok=True)
             lock_file = cache_lock_path(cache_dir, key.digest)
+            stack.enter_context(_key_lock(lock_file.with_suffix(".pin"), fcntl.LOCK_SH))
             stack.enter_context(
-                _singleflight_lock(
+                _key_lock(
                     lock_file,
+                    fcntl.LOCK_EX,
                     on_wait=(
                         (lambda: on_wait(key.digest)) if on_wait is not None else None
                     ),
@@ -672,23 +639,27 @@ def get_or_compute_base_packages(
                 status="bypass", cache_key=key.digest, packages=evaluator()
             )
 
-        status, cached_pkgs = read_cache_entry(cache_dir, key, systems)
-        if status == "hit" and cached_pkgs is not None:
-            return BaseEvalCacheResult(
-                status="hit", cache_key=key.digest, packages=cached_pkgs
-            )
-        if status == "corrupt":
-            target = cache_entry_path(cache_dir, key.digest)
-            warn(f"Corrupt base eval cache entry {target}; removing and re-evaluating")
-            with contextlib.suppress(OSError):
-                target.unlink(missing_ok=True)
+        status, packages = read_cache_entry(cache_dir, key, systems)
+        if packages is None:
+            if status == "corrupt":
+                target = cache_entry_path(cache_dir, key.digest)
+                warn(
+                    f"Corrupt base eval cache entry {target}; removing and re-evaluating"
+                )
+                with contextlib.suppress(OSError):
+                    target.unlink(missing_ok=True)
 
-        computed = evaluator()
-        try:
-            write_cache_entry_atomic(cache_dir, key, computed)
-            prune_cache(cache_dir, cache_config.max_entries, keep_key=key.digest)
-        except OSError as exc:
-            warn(f"Failed to write base eval cache in {cache_dir}: {exc}")
-        return BaseEvalCacheResult(
-            status="miss", cache_key=key.digest, packages=computed
-        )
+            packages = evaluator()
+            try:
+                write_cache_entry_atomic(cache_dir, key, packages)
+            except OSError as exc:
+                warn(f"Failed to write base eval cache in {cache_dir}: {exc}")
+                return BaseEvalCacheResult(
+                    status="bypass", cache_key=key.digest, packages=packages
+                )
+            status = "miss"
+
+    # Pruning after releasing our pin lets the last waiter bring the cache
+    # back under its cap even if every candidate was busy during an earlier scan.
+    prune_cache(cache_dir, cache_config.max_entries)
+    return BaseEvalCacheResult(status=status, cache_key=key.digest, packages=packages)

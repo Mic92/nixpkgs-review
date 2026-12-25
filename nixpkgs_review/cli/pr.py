@@ -159,10 +159,11 @@ def pr_command(args: argparse.Namespace) -> str:
             for pr, path, attrs, commit in contexts
         )
 
-        if args.no_shell:
-            sys.exit(0 if all_succeeded or args.no_exit_status else 1)
-
+        # A failed inventory never reaches start_review. In particular,
+        # all([]) must not turn a failed local evaluation into success.
         if len(contexts) != len(prs):
             sys.exit(1)
+        if args.no_shell:
+            sys.exit(0 if all_succeeded or args.no_exit_status else 1)
     assert builddir is not None
     return str(builddir.path)

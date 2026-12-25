@@ -374,10 +374,17 @@ def common_flags() -> list[CommonFlag]:
             "`--eval-store` (e.g. `auto` to keep evaluation local with a remote --store)",
         ),
         CommonFlag(
+            "--base-eval-cache",
+            action="store_true",
+            help="Reuse local base evaluations across reviews of the same revision "
+            "(also NIXPKGS_REVIEW_BASE_EVAL_CACHE=1). Only enable for package sets "
+            "independent of temporary paths and other ambient inputs.",
+        ),
+        CommonFlag(
             "--base-eval-cache-dir",
             type=Path,
             default=None,
-            help="Directory used to cache base `list_packages` evaluations "
+            help="Enable the base evaluation cache and choose its directory "
             "(defaults to `$NIXPKGS_REVIEW_BASE_EVAL_CACHE_DIR` or "
             "`<cache-dir>/nixpkgs-review/base-eval-cache`)",
         ),

@@ -34,9 +34,11 @@ from nixpkgs_review.base_eval_cache import (
     read_cache_entry,
     write_cache_entry_atomic,
 )
+from nixpkgs_review.builddir import Builddir
 from nixpkgs_review.cli import main, parse_args
+from nixpkgs_review.errors import NixpkgsReviewError
 from nixpkgs_review.nix import BuildConfig
-from nixpkgs_review.review import Package
+from nixpkgs_review.review import Package, Review, ReviewConfig, ShellOptions
 from nixpkgs_review.review import list_packages as real_list_packages
 from nixpkgs_review.utils import System, current_system
 
@@ -304,18 +306,27 @@ def test_cache_key_invalidation_overlays_env_and_tools(
     ov_nonempty.mkdir()
     (ov_nonempty / "custom.nix").write_text("self: super: {}\n", encoding="utf-8")
     cfg_ov, _ = _make_config(tmp_path, _ConfigSpec(overlay_dir=ov_nonempty))
-    assert _key_for(cfg_ov, wt).digest != base_key.digest
 
     cfg_np, _ = _make_config(
         tmp_path, _ConfigSpec(extra_nix_path=f"extra={tmp_path / 'foo'}")
     )
-    assert _key_for(cfg_np, wt).digest != base_key.digest
+    for unsupported in (cfg_ov, cfg_np):
+        assert (
+            build_cache_key(
+                BaseEvalCacheKeyInputs(
+                    _SHA_A, [], {"x86_64-linux"}, unsupported, "{}", worktree_dir=wt
+                )
+            )
+            is None
+        )
 
-    # host_system
     with patch(
-        "nixpkgs_review.base_eval_cache.current_system", return_value="aarch64-darwin"
+        "nixpkgs_review.base_eval_cache.current_system",
+        side_effect=["x86_64-linux", "aarch64-darwin"],
     ):
-        assert _key_for(cfg, wt).digest != base_key.digest
+        linux_key = _key_for(cfg, wt)
+        darwin_key = _key_for(cfg, wt)
+        assert linux_key.digest != darwin_key.digest
 
     # Nix environment variables
     for env_var, env_val in [
@@ -345,13 +356,168 @@ def test_cache_key_invalidation_overlays_env_and_tools(
         assert _key_for(cfg, wt).digest != base_key.digest
 
 
+def test_cache_does_not_store_credentials(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("NIX_CONFIG", "access-tokens = example.invalid=env-secret")
+    cfg, wt = _make_config(
+        tmp_path,
+        _ConfigSpec(options=(("access-tokens", "example.invalid=option-secret"),)),
+    )
+    monkeypatch.setenv("NIXPKGS_CONFIG", str(cfg.nixpkgs_config))
+    key = _key_for(cfg, wt)
+    entry = write_cache_entry_atomic(tmp_path, key, _sample_packages())
+    data = gzip.decompress(entry.read_bytes())
+    assert b"env-secret" not in data
+    assert b"option-secret" not in data
+    assert b"key_material" not in data
+
+
+def _tiny_review(tmp_path: Path, builddir: Builddir, config: str) -> Review:
+    cfg = tmp_path / "config.nix"
+    cfg.write_text(config)
+    return Review(
+        builddir=builddir,
+        build_config=BuildConfig(
+            allow=AllowedFeatures([]), nix_path=builddir.nix_path, nixpkgs_config=cfg
+        ),
+        review_config=ReviewConfig(
+            remote="origin",
+            systems=[current_system()],
+            extra_nixpkgs_config=config,
+            base_eval_cache=BaseEvalCacheConfig(
+                enabled=True, cache_dir=tmp_path / "cache"
+            ),
+        ),
+        shell_options=ShellOptions(),
+    )
+
+
+def _tiny_tree(value: str) -> str:
+    return f"""{{ system, config }}: {{
+      lib.recurseIntoAttrs = x: x // {{ recurseForDerivations = true; }};
+      pkg = derivation {{
+        inherit system;
+        name = "pkg-1";
+        builder = "/bin/sh";
+        variant = {value};
+      }};
+      unavailable = throw "ordinary per-package error";
+    }}"""
+
+
+def _review_tiny_tree(review: Review, base: str) -> set[str]:
+    """Exercise the real two listings and diff without Git or a build."""
+    tree = review.builddir.worktree_dir / "default.nix"
+    with (
+        patch.object(
+            review, "git_worktree", side_effect=lambda _: tree.write_text(base)
+        ),
+        patch.object(
+            review,
+            "git_merge",
+            side_effect=lambda _: tree.write_text(_tiny_tree('"old"')),
+        ),
+        patch.object(review, "build", return_value={}) as build,
+    ):
+        review.build_commit(_SHA_A, _SHA_B)
+        changed: set[str] = build.call_args.args[0][current_system()]
+        return changed
+
+
+@pytest.mark.parametrize("source", ["environment", "import", "nix.conf"])
+def test_changed_input_cannot_hide_a_rebuild(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, source: str
+) -> None:
+    monkeypatch.setenv("NIXPKGS_REVIEW_CACHE_DIR", str(tmp_path))
+    monkeypatch.setenv("NIXPKGS_CONFIG", str(tmp_path / "config.nix"))
+    monkeypatch.delenv("NIX_CONFIG", raising=False)
+    settings = tmp_path / "nix.conf"
+    settings.write_text("experimental-features = nix-command\n")
+    monkeypatch.setenv("NIX_USER_CONF_FILES", str(settings))
+    imported = tmp_path / "input.nix"
+    imported.write_text('"old"')
+    monkeypatch.setenv("REVIEW_VARIANT", "old")
+    config = {
+        "environment": '{ variant = builtins.getEnv "REVIEW_VARIANT"; }',
+        "import": f"{{ variant = import {imported}; }}",
+        "nix.conf": "{}",
+    }[source]
+    expression = (
+        'if builtins ? fetchClosure then "new" else "old"'
+        if source == "nix.conf"
+        else "config.variant"
+    )
+    with Builddir("tiny") as builddir:
+        review = _tiny_review(tmp_path, builddir, config)
+        base = _tiny_tree(expression)
+        assert _review_tiny_tree(review, base) == set()
+        if source == "nix.conf":
+            settings.write_text("experimental-features = nix-command fetch-closure\n")
+        elif source == "import":
+            imported.write_text('"new"')
+        else:
+            monkeypatch.setenv("REVIEW_VARIANT", "new")
+        assert _review_tiny_tree(review, base) == {"pkg"}
+        entries = list((tmp_path / "cache").glob(f"*{CACHE_FILE_SUFFIX}"))
+        assert len(entries) == (2 if source == "nix.conf" else 0)
+
+
+def test_system_error_does_not_publish_an_empty_inventory(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("NIXPKGS_REVIEW_CACHE_DIR", str(tmp_path))
+    monkeypatch.setenv("NIXPKGS_CONFIG", str(tmp_path / "config.nix"))
+    with Builddir("tiny") as builddir:
+        review = _tiny_review(tmp_path, builddir, "{}")
+        with pytest.raises(NixpkgsReviewError, match="system unavailable"):
+            _review_tiny_tree(review, '{ system, config }: throw "system unavailable"')
+        assert not list((tmp_path / "cache").glob(f"*{CACHE_FILE_SUFFIX}"))
+        with patch(
+            "nixpkgs_review.review.list_packages", wraps=real_list_packages
+        ) as listing:
+            assert _review_tiny_tree(review, _tiny_tree('"new"')) == {"pkg"}
+            assert _review_tiny_tree(review, _tiny_tree('"new"')) == {"pkg"}
+            assert [call.kwargs["check_meta"] for call in listing.call_args_list] == [
+                False,
+                True,
+                True,
+            ]
+
+
+def test_pr_no_shell_reports_inventory_failure(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("NIXPKGS_REVIEW_CACHE_DIR", str(tmp_path))
+    with (
+        patch("nixpkgs_review.buildenv.find_nixpkgs_root", return_value=tmp_path),
+        patch.object(
+            Review, "build_pr", side_effect=NixpkgsReviewError("system unavailable")
+        ),
+        pytest.raises(SystemExit) as exit_info,
+    ):
+        main("nixpkgs-review", ["pr", "--no-shell", "--eval", "local", "1"])
+    assert exit_info.value.code == 1
+
+
+def test_cache_preserves_order_of_colliding_attr_paths(tmp_path: Path) -> None:
+    key = BaseEvalCacheKey("a" * 64)
+    packages: dict[System, list[PackageTuple]] = {
+        "x86_64-linux": [
+            ("nested", "1", "foo.bar", "/nix/store/zzz", None),
+            ("literal", "1", "foo.bar", "/nix/store/aaa", None),
+        ]
+    }
+    write_cache_entry_atomic(tmp_path, key, packages)
+    assert read_cache_entry(tmp_path, key, set(packages)) == ("hit", packages)
+
+
 def test_corrupt_truncated_and_checksum_mismatch_recovery(
     tmp_path: Path,
 ) -> None:
     cache_dir = tmp_path / "cache"
     key = BaseEvalCacheKey(
         digest=hashlib.sha256(b"test-corrupt").hexdigest(),
-        material={"schema_version": CACHE_SCHEMA_VERSION, "base_rev": _SHA_A},
     )
     systems = {"x86_64-linux"}
     expected = _sample_packages("x86_64-linux")
@@ -368,7 +534,10 @@ def test_corrupt_truncated_and_checksum_mismatch_recovery(
         json.dumps(valid_payload, sort_keys=True, separators=(",", ":")).encode()
     ).hexdigest()
 
+    invalid_block = bytearray(gzip.compress(b"valid gzip header", mtime=0))
+    invalid_block[10] |= 6  # reserved DEFLATE block type
     corrupt_cases: list[bytes] = [
+        bytes(invalid_block),
         b"not-gzip-at-all",
         gzip.compress(b"truncated")[:8],
         gzip.compress(b"not json\n{}\n"),
@@ -377,7 +546,6 @@ def test_corrupt_truncated_and_checksum_mismatch_recovery(
                 "schema_version": CACHE_SCHEMA_VERSION + 1,
                 "status": "complete",
                 "cache_key": key.digest,
-                "key_material": key.material,
                 "payload_sha256": valid_payload_sha,
             },
             valid_payload,
@@ -387,7 +555,15 @@ def test_corrupt_truncated_and_checksum_mismatch_recovery(
                 "schema_version": CACHE_SCHEMA_VERSION,
                 "status": "partial",
                 "cache_key": key.digest,
-                "key_material": key.material,
+                "payload_sha256": valid_payload_sha,
+            },
+            valid_payload,
+        ),
+        _make_gz(
+            {
+                "schema_version": CACHE_SCHEMA_VERSION,
+                "status": "complete",
+                "cache_key": "f" * 64,
                 "payload_sha256": valid_payload_sha,
             },
             valid_payload,
@@ -397,17 +573,6 @@ def test_corrupt_truncated_and_checksum_mismatch_recovery(
                 "schema_version": CACHE_SCHEMA_VERSION,
                 "status": "complete",
                 "cache_key": key.digest,
-                "key_material": {"tampered": True},
-                "payload_sha256": valid_payload_sha,
-            },
-            valid_payload,
-        ),
-        _make_gz(
-            {
-                "schema_version": CACHE_SCHEMA_VERSION,
-                "status": "complete",
-                "cache_key": key.digest,
-                "key_material": key.material,
                 "payload_sha256": "0" * 64,
             },
             valid_payload,
@@ -417,7 +582,6 @@ def test_corrupt_truncated_and_checksum_mismatch_recovery(
                 "schema_version": CACHE_SCHEMA_VERSION,
                 "status": "complete",
                 "cache_key": key.digest,
-                "key_material": key.material,
                 "payload_sha256": hashlib.sha256(b"{}").hexdigest(),
             },
             {},
@@ -455,7 +619,6 @@ def test_interrupted_writer_cleans_up_temp_files(
     cache_dir = tmp_path / "cache"
     key = BaseEvalCacheKey(
         digest=hashlib.sha256(b"interrupt-test").hexdigest(),
-        material={"schema_version": CACHE_SCHEMA_VERSION, "base_rev": _SHA_A},
     )
 
     def _boom(_self: Path, _dst: Path) -> Path:
@@ -478,7 +641,6 @@ def test_lru_eviction_updates_mtime_on_hit(tmp_path: Path) -> None:
     keys = [
         BaseEvalCacheKey(
             digest=hashlib.sha256(f"lru-{i}".encode()).hexdigest(),
-            material={"schema_version": CACHE_SCHEMA_VERSION, "idx": i},
         )
         for i in range(4)
     ]
@@ -496,7 +658,7 @@ def test_lru_eviction_updates_mtime_on_hit(tmp_path: Path) -> None:
 
     # Write K3 and prune to max_entries=3 -> K1 must be evicted, K0/K2/K3 kept.
     write_cache_entry_atomic(cache_dir, keys[3], pkgs)
-    evicted = prune_cache(cache_dir, max_entries=3, keep_key=keys[3].digest)
+    evicted = prune_cache(cache_dir, max_entries=3)
     assert evicted == [cache_entry_path(cache_dir, keys[1].digest)]
 
     assert cache_entry_path(cache_dir, keys[0].digest).exists()
@@ -504,6 +666,71 @@ def test_lru_eviction_updates_mtime_on_hit(tmp_path: Path) -> None:
     assert not cache_lock_path(cache_dir, keys[1].digest).exists()
     assert cache_entry_path(cache_dir, keys[2].digest).exists()
     assert cache_entry_path(cache_dir, keys[3].digest).exists()
+
+
+def test_pruning_preserves_unrelated_files(tmp_path: Path) -> None:
+    key = BaseEvalCacheKey("f" * 64)
+    for name in ("report", "0" * 64):
+        for suffix in (".jsonl.gz", ".lock"):
+            (tmp_path / (name + suffix)).write_text("unrelated")
+    cache_entry_path(tmp_path, "1" * 64).symlink_to(tmp_path / "report.jsonl.gz")
+    unrelated = list(tmp_path.iterdir())
+    write_cache_entry_atomic(tmp_path, key, _sample_packages())
+    assert prune_cache(tmp_path, max_entries=1) == []
+    assert all(path.read_text() == "unrelated" for path in unrelated)
+
+
+def test_pruning_cannot_evict_a_waiters_result(tmp_path: Path) -> None:
+    config = BaseEvalCacheConfig(enabled=True, cache_dir=tmp_path, max_entries=1)
+    first = BaseEvalCacheKey("a" * 64)
+    other = BaseEvalCacheKey("b" * 64)
+    started = threading.Event()
+    waiting = threading.Event()
+    published = threading.Event()
+    release = threading.Event()
+
+    def write(
+        directory: Path, key: BaseEvalCacheKey, packages: dict[str, list[PackageTuple]]
+    ) -> Path:
+        target = write_cache_entry_atomic(directory, key, packages)
+        if key == first:
+            published.set()
+            assert release.wait(timeout=10)
+        return target
+
+    def lookup(key: BaseEvalCacheKey, *, leader: bool = False) -> str:
+        def evaluate() -> dict[str, list[PackageTuple]]:
+            if key == first:
+                assert leader, "waiter repeated the evaluation"
+                started.set()
+                assert waiting.wait(timeout=10)
+            return _sample_packages()
+
+        return get_or_compute_base_packages(
+            cache_config=config,
+            key=key,
+            systems={"x86_64-linux"},
+            evaluator=evaluate,
+            on_wait=lambda _: waiting.set(),
+        ).status
+
+    with (
+        patch("nixpkgs_review.base_eval_cache.write_cache_entry_atomic", write),
+        concurrent.futures.ThreadPoolExecutor(max_workers=3) as pool,
+    ):
+        writer = pool.submit(lookup, first, leader=True)
+        assert started.wait(timeout=10)
+        waiter = pool.submit(lookup, first)
+        assert published.wait(timeout=10)
+        try:
+            assert pool.submit(lookup, other).result(timeout=5) == "miss"
+        finally:
+            release.set()
+        assert writer.result() == "miss"
+        assert waiter.result() == "hit"
+    assert len(list(tmp_path.glob(f"*{CACHE_FILE_SUFFIX}"))) == 1
+    assert len(list(tmp_path.glob("*.lock"))) == 1
+    assert len(list(tmp_path.glob("*.pin"))) == 1
 
 
 def test_readonly_cache_dir_graceful_fallback_and_warm_hit(
@@ -516,11 +743,9 @@ def test_readonly_cache_dir_graceful_fallback_and_warm_hit(
     pkgs = _sample_packages("x86_64-linux")
     key_miss = BaseEvalCacheKey(
         digest=hashlib.sha256(b"ro-miss").hexdigest(),
-        material={"schema_version": CACHE_SCHEMA_VERSION, "k": "miss"},
     )
     key_hit = BaseEvalCacheKey(
         digest=hashlib.sha256(b"ro-hit").hexdigest(),
-        material={"schema_version": CACHE_SCHEMA_VERSION, "k": "hit"},
     )
 
     cache_dir = tmp_path / "ro-cache"
@@ -570,7 +795,6 @@ def test_evaluator_oserror_not_swallowed_or_retried(tmp_path: Path) -> None:
     cache_dir = tmp_path / "cache"
     key = BaseEvalCacheKey(
         digest=hashlib.sha256(b"eval-oserror").hexdigest(),
-        material={"schema_version": CACHE_SCHEMA_VERSION, "k": "err"},
     )
     calls = 0
 
@@ -594,7 +818,6 @@ def test_singleflight_multithread_runs_evaluator_once(tmp_path: Path) -> None:
     cache_dir = tmp_path / "cache"
     key = BaseEvalCacheKey(
         digest=hashlib.sha256(b"sf-threads").hexdigest(),
-        material={"schema_version": CACHE_SCHEMA_VERSION, "k": "threads"},
     )
     systems = {"x86_64-linux"}
     pkgs = _sample_packages("x86_64-linux")
@@ -651,7 +874,6 @@ def test_singleflight_multiprocess_runs_evaluator_once(tmp_path: Path) -> None:
 import hashlib, json, os, sys, time
 from pathlib import Path
 from nixpkgs_review.base_eval_cache import (
-    CACHE_SCHEMA_VERSION,
     BaseEvalCacheConfig,
     BaseEvalCacheKey,
     get_or_compute_base_packages,
@@ -664,7 +886,6 @@ go_file = Path(sys.argv[4])
 
 key = BaseEvalCacheKey(
     digest=hashlib.sha256(b"sf-multiprocess").hexdigest(),
-    material={"schema_version": CACHE_SCHEMA_VERSION, "k": "mp"},
 )
 pkgs = {
     "x86_64-linux": [
@@ -744,7 +965,6 @@ def test_singleflight_releases_lock_when_first_evaluator_fails(tmp_path: Path) -
     cache_dir = tmp_path / "cache"
     key = BaseEvalCacheKey(
         digest=hashlib.sha256(b"sf-fail").hexdigest(),
-        material={"schema_version": CACHE_SCHEMA_VERSION, "k": "fail"},
     )
     systems = {"x86_64-linux"}
     pkgs = _sample_packages("x86_64-linux")
@@ -783,6 +1003,7 @@ def test_singleflight_releases_lock_when_first_evaluator_fails(tmp_path: Path) -
 def test_cli_flags_and_env_configuration(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    monkeypatch.delenv("NIXPKGS_REVIEW_BASE_EVAL_CACHE", raising=False)
     monkeypatch.delenv("NIXPKGS_REVIEW_BASE_EVAL_CACHE_DIR", raising=False)
     monkeypatch.delenv("NIXPKGS_REVIEW_NO_BASE_EVAL_CACHE", raising=False)
     monkeypatch.delenv("NIXPKGS_REVIEW_BASE_EVAL_CACHE_MAX_ENTRIES", raising=False)
@@ -793,7 +1014,15 @@ def test_cli_flags_and_env_configuration(
         == (tmp_path / "root-cache" / "nixpkgs-review" / "base-eval-cache").absolute()
     )
 
+    default_args = parse_args("nixpkgs-review", ["rev", "HEAD"])
+    assert not base_eval_cache_config_from_args(default_args).enabled
+    opted_in = parse_args("nixpkgs-review", ["rev", "HEAD", "--base-eval-cache"])
+    assert base_eval_cache_config_from_args(opted_in).enabled
+    monkeypatch.setenv("NIXPKGS_REVIEW_BASE_EVAL_CACHE", "1")
+    assert base_eval_cache_config_from_args(default_args).enabled
+    monkeypatch.delenv("NIXPKGS_REVIEW_BASE_EVAL_CACHE")
     monkeypatch.setenv("NIXPKGS_REVIEW_BASE_EVAL_CACHE_DIR", str(tmp_path / "explicit"))
+    assert base_eval_cache_config_from_args(default_args).enabled
     assert default_base_eval_cache_dir() == (tmp_path / "explicit").absolute()
 
     args = parse_args(
@@ -867,6 +1096,8 @@ def test_end_to_end_rev_hit_miss_parity_and_branch_rev_invalidation(
             "exit 0",
             "--build-graph",
             "nix",
+            "--num-eval-workers",
+            "1",  # byte comparisons require deterministic package order
             "--extra-nixpkgs-config",
             "{ pkgCount = 3; }",
         ]

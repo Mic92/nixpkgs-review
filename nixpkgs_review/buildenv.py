@@ -13,6 +13,19 @@ if TYPE_CHECKING:
     import types
 
 
+def render_nixpkgs_config(*, allow_aliases: bool, extra_nixpkgs_config: str) -> str:
+    aliases_config = "allowAliases = false;" if not allow_aliases else ""
+    return f"""{{
+  allowUnfree = true;
+  allowBroken = true;
+  {aliases_config}
+  checkMeta = true;
+  ## TODO: also build packages marked as insecure
+  # allowInsecurePredicate = x: true;
+}} // {extra_nixpkgs_config}
+"""
+
+
 class Buildenv:
     def __init__(self, *, allow_aliases: bool, extra_nixpkgs_config: str) -> None:
         if not (
@@ -24,16 +37,9 @@ class Buildenv:
         self.nixpkgs_config = NamedTemporaryFile(suffix=".nix")  # noqa: SIM115
         self.old_cwd: Path | None = None
         self.environ: dict[str, str] | None = None
-        aliases_config = "allowAliases = false;" if not allow_aliases else ""
-        config_content = f"""{{
-  allowUnfree = true;
-  allowBroken = true;
-  {aliases_config}
-  checkMeta = true;
-  ## TODO: also build packages marked as insecure
-  # allowInsecurePredicate = x: true;
-}} // {extra_nixpkgs_config}
-"""
+        config_content = render_nixpkgs_config(
+            allow_aliases=allow_aliases, extra_nixpkgs_config=extra_nixpkgs_config
+        )
         self.nixpkgs_config.write(config_content.encode())
         self.nixpkgs_config.flush()
 

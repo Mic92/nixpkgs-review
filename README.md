@@ -186,6 +186,30 @@ use the `--extra-nixpkgs-config` flag to supply extra configuration for nixpkgs.
 $ nixpkgs-review pr 37242 --extra-nixpkgs-config '{ cudaSupport = true; }'
 ```
 
+## Reusing local base evaluations
+
+When several reviews share a base revision, opt in with `--base-eval-cache`
+or `NIXPKGS_REVIEW_BASE_EVAL_CACHE=1`. Each review still evaluates the merged
+tree. Concurrent reviews with the same key share one base evaluation.
+
+```console
+$ nixpkgs-review rev HEAD --base-eval-cache --no-shell
+```
+
+Use this only with a trusted cache directory and package sets whose outputs
+are independent of temporary checkout paths, time and other untracked inputs.
+The cache is off by default. It skips custom overlays and extra Nixpkgs
+configuration outside a flat set of boolean, nonnegative integer or null
+literals. Changes to effective Nix settings invalidate the cache.
+
+The cache keeps the 16 most recently used entries under
+`nixpkgs-review/base-eval-cache` in the usual cache root. Setting
+`--base-eval-cache-dir` or `NIXPKGS_REVIEW_BASE_EVAL_CACHE_DIR` also enables
+caching. Set `--base-eval-cache-max-entries` or
+`NIXPKGS_REVIEW_BASE_EVAL_CACHE_MAX_ENTRIES` to change the limit. A limit
+of zero, `--no-base-eval-cache` or `NIXPKGS_REVIEW_NO_BASE_EVAL_CACHE=1`
+disables caching even when a directory is set.
+
 ## Using nixpkgs-review in scripts or other programs
 
 After building, `nixpkgs-review` will normally start your `$SHELL` with the
