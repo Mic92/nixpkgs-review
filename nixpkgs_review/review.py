@@ -866,6 +866,39 @@ def list_packages(
 
     Compared to `nix-env -qaP` this bounds memory per worker and evaluates
     systems and attributes in parallel."""
+    packages = _list_packages_once(build_config, systems, check_meta=check_meta)
+    # A system marker can survive the loss of all its package rows. Confirm
+    # an apparent empty set independently before diffing or caching it.
+    for system, rows in packages.items():
+        if rows:
+            continue
+        confirmed = _list_packages_once(
+            build_config, {system}, check_meta=check_meta, direct=True
+        )
+        if confirmed[system]:
+            msg = f"Failed to list packages: missing package output for {system}"
+            raise NixpkgsReviewError(msg)
+    return packages
+
+
+def _list_packages_once(
+    build_config: BuildConfig,
+    systems: set[System],
+    *,
+    check_meta: bool,
+    direct: bool = False,
+) -> dict[System, list[Package]]:
+    expr = (
+        f"import {LIST_PACKAGES_NIX} "
+        f"{{ systems = builtins.fromJSON ''{json.dumps(sorted(systems))}''; "
+        f"pkgs = {json.dumps(build_config.pkgs)}; }}"
+    )
+    # For a direct recheck, traverse the single system's subtree as the
+    # evaluation root. Its marker is still required, but paths omit the
+    # system prefix.
+    if direct:
+        (only_system,) = systems
+        expr = f"builtins.head (builtins.attrValues ({expr}))"
     cmd = [
         "nix-eval-jobs",
         "--workers",
@@ -876,11 +909,7 @@ def list_packages(
         *(["--meta"] if check_meta else []),
         *nix_common_flags(build_config),
         "--expr",
-        (
-            f"import {LIST_PACKAGES_NIX} "
-            f"{{ systems = builtins.fromJSON ''{json.dumps(sorted(systems))}''; "
-            f"pkgs = {json.dumps(build_config.pkgs)}; }}"
-        ),
+        expr,
     ]
     info("$ " + shlex.join(cmd))
     packages: dict[System, list[Package]] = {system: [] for system in systems}
@@ -898,17 +927,24 @@ def list_packages(
         listing_error = None
         for line in proc.stdout:
             job = json.loads(line)
+            path = job.get("attrPath") or []
+            path = [only_system, *path] if direct else path
             if "error" in job:
                 # Ordinary package refusals (broken packages, aliases, etc.)
                 # are expected below <system>.packages. A failure at or
                 # above that root loses an entire inventory.
-                if job.get("fatal") or len(job.get("attrPath") or []) < 3:
+                if job.get("fatal") or len(path) < 3:
                     listing_error = job["error"]
                 continue
-            system, kind, *attr = job["attrPath"]
-            if kind == "present":
-                missing_systems.discard(system)
-                continue
+            match path:
+                case [system, "present"]:
+                    missing_systems.discard(system)
+                    continue
+                case [system, "packages", *attr] if system in systems:
+                    pass
+                case _:
+                    listing_error = f"unexpected evaluator path {path!r}"
+                    continue
             pname, version = _parse_drv_name(job["name"])
             packages[system].append(
                 Package(

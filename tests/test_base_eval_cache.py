@@ -14,7 +14,7 @@ import time
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
-from unittest.mock import MagicMock, mock_open, patch
+from unittest.mock import DEFAULT, MagicMock, mock_open, patch
 
 import pytest
 
@@ -518,6 +518,91 @@ def test_silent_system_omission_fails_before_diff_and_is_not_cached(
                 review.build_commit(_SHA_A, _SHA_B)
             merge.assert_not_called()
             assert not cache_entry_path(tmp_path / "cache", key.digest).exists()
+
+
+def test_marker_without_package_rows_is_checked_before_caching(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("NIXPKGS_REVIEW_CACHE_DIR", str(tmp_path))
+    monkeypatch.setenv("NIXPKGS_CONFIG", str(tmp_path / "config.nix"))
+    key = BaseEvalCacheKey("a" * 64)
+    with Builddir("tiny") as builddir:
+        review = _tiny_review(tmp_path, builddir, "{}")
+        review.systems = {"x86_64-linux", "aarch64-linux"}
+        tree = builddir.worktree_dir / "default.nix"
+        tree.write_text(_tiny_tree('"same"'))
+        # Lose only the aarch64 package rows in the initial listing. Leave
+        # both markers intact and use the real evaluator for the recheck.
+        partial = MagicMock()
+        partial.__enter__.return_value = partial
+        partial.wait.return_value = 0
+        partial.stdout = [
+            json.dumps({"attrPath": ["aarch64-linux", "present"]}),
+            json.dumps({"attrPath": ["x86_64-linux", "present"]}),
+            json.dumps(
+                {
+                    "attrPath": ["x86_64-linux", "packages", "pkg"],
+                    "name": "pkg-1",
+                    "outputs": {"out": "/nix/store/pkg"},
+                }
+            ),
+        ]
+        with (
+            patch("nixpkgs_review.review.build_cache_key", return_value=key),
+            patch.object(review, "git_worktree"),
+            patch.object(review, "git_merge") as merge,
+            patch.object(review, "build", return_value={}) as build,
+        ):
+            with (
+                patch(
+                    "subprocess.Popen",
+                    wraps=subprocess.Popen,
+                    side_effect=[partial, DEFAULT],
+                ) as popen,
+                pytest.raises(
+                    NixpkgsReviewError, match="missing package output for aarch64-linux"
+                ),
+            ):
+                review.build_commit(_SHA_A, _SHA_B)
+            recheck = popen.call_args.args[0][-1]
+            assert "aarch64-linux" in recheck
+            assert "x86_64-linux" not in recheck
+            merge.assert_not_called()
+            build.assert_not_called()
+            assert not cache_entry_path(tmp_path / "cache", key.digest).exists()
+            assert not list((tmp_path / "cache").glob("*.lock"))
+            assert not list((tmp_path / "cache").glob("*.pin"))
+            for _ in range(2):
+                review.build_commit(_SHA_A, _SHA_B)
+                assert build.call_args.args[0] == {
+                    "x86_64-linux": set(),
+                    "aarch64-linux": set(),
+                }
+            assert cache_entry_path(tmp_path / "cache", key.digest).is_file()
+
+
+def test_empty_recheck_requires_its_own_system_marker(tmp_path: Path) -> None:
+    config, _ = _make_config(tmp_path, _ConfigSpec(pkgs="pkgsAlt"))
+    grouped = MagicMock()
+    direct = MagicMock()
+    grouped.__enter__.return_value.stdout = [
+        json.dumps({"attrPath": ["x86_64-linux", "present"]})
+    ]
+    direct.__enter__.return_value.stdout = []
+    for proc in (grouped, direct):
+        proc.__enter__.return_value.wait.return_value = 0
+
+    with (
+        patch("subprocess.Popen", side_effect=[grouped, direct]) as popen,
+        pytest.raises(
+            NixpkgsReviewError, match="missing system output for x86_64-linux"
+        ),
+    ):
+        real_list_packages(config, {"x86_64-linux"}, check_meta=True)
+    assert popen.call_count == 2
+    for call in popen.call_args_list:
+        assert "--meta" in call.args[0]
+        assert "pkgsAlt" in call.args[0][-1]
 
 
 def test_empty_system_and_marker_named_packages_survive_cache_hit(

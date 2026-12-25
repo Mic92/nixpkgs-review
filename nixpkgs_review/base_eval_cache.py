@@ -34,7 +34,8 @@ if TYPE_CHECKING:
 
     from .nix import BuildConfig
 
-CACHE_SCHEMA_VERSION: Final[int] = 3
+# Earlier versions could publish an empty inventory from a marker alone.
+CACHE_SCHEMA_VERSION: Final[int] = 4
 _CACHE_PREFIX: Final = f"nixpkgs-review-base-v{CACHE_SCHEMA_VERSION}-"
 DEFAULT_MAX_ENTRIES: Final[int] = 16
 CACHE_FILE_SUFFIX: Final[str] = ".jsonl.gz"

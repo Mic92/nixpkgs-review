@@ -202,6 +202,10 @@ The cache is off by default. It skips custom overlays and extra Nixpkgs
 configuration outside a flat set of boolean, nonnegative integer or null
 literals. Changes to effective Nix settings invalidate the cache.
 
+If a local evaluation reports zero packages for a system, the reviewer
+checks that system separately, even with caching disabled. If the second
+listing finds packages, the review stops before using the empty result.
+
 The cache keeps the 16 most recently used entries under
 `nixpkgs-review/base-eval-cache` in the usual cache root. Setting
 `--base-eval-cache-dir` or `NIXPKGS_REVIEW_BASE_EVAL_CACHE_DIR` also enables
