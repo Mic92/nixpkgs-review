@@ -5,6 +5,7 @@ import os
 import shlex
 import shutil
 import subprocess
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from pathlib import Path
 from sys import platform
@@ -15,6 +16,8 @@ from .errors import NixpkgsReviewError
 from .utils import ROOT, System, info, sh, warn
 
 if TYPE_CHECKING:
+    from collections.abc import Iterable
+
     from .allow import AllowedFeatures
 
 
@@ -47,29 +50,35 @@ class Attr:
     _path_verified: bool | None = field(init=False, default=None)
 
     def was_build(self) -> bool:
-        if self.outputs is None or len(self.outputs) == 0:
+        if not self.outputs:
             return False
-
-        if self._path_verified is not None:
-            return self._path_verified
-
-        res = subprocess.run(
-            [
-                "nix",
-                "--extra-experimental-features",
-                "nix-command",
-                *store_flags(self.store),
-                "store",
-                "verify",
-                "--no-contents",
-                "--no-trust",
-                *self.outputs.values(),
-            ],
-            stderr=subprocess.DEVNULL,
-            check=False,
-        )
-        self._path_verified = res.returncode == 0
+        if self._path_verified is None:
+            self._path_verified = _verify_paths(self.store, self.outputs.values())
         return self._path_verified
+
+    @staticmethod
+    def verify_builds(attrs: Iterable[Attr], *, max_workers: int | None) -> None:
+        """Prime was_build() once per store, retrying failed groups individually."""
+        by_store: dict[str | None, list[Attr]] = {}
+        for attr in attrs:
+            if attr.outputs and attr._path_verified is None:  # noqa: SLF001
+                by_store.setdefault(attr.store, []).append(attr)
+
+        retry: list[Attr] = []
+        for store, group in by_store.items():
+            paths = (p for attr in group for p in (attr.outputs or {}).values())
+            verified = _verify_paths(store, paths)
+            # A nonzero status doesn't tell us which package failed.
+            if verified or len(group) == 1:
+                for attr in group:
+                    attr._path_verified = verified  # noqa: SLF001
+            else:
+                retry.extend(group)
+
+        if retry:
+            with ThreadPoolExecutor(max_workers=max_workers) as pool:
+                for future in [pool.submit(attr.was_build) for attr in retry]:
+                    future.result()
 
     def is_test(self) -> bool:
         return (
@@ -90,6 +99,28 @@ class Attr:
 
     def serialize(self) -> dict[str, Any]:
         return {"name": self.name, "aliases": self.aliases}
+
+
+def _verify_paths(store: str | None, paths: Iterable[Path]) -> bool:
+    # Pass installables on stdin so large reviews cannot exceed ARG_MAX.
+    res = subprocess.run(
+        [
+            "nix",
+            "--extra-experimental-features",
+            "nix-command",
+            *store_flags(store),
+            "store",
+            "verify",
+            "--no-contents",
+            "--no-trust",
+            "--stdin",
+        ],
+        input="".join(f"{path}\n" for path in paths),
+        text=True,
+        stderr=subprocess.DEVNULL,
+        check=False,
+    )
+    return res.returncode == 0
 
 
 def option_flags(options: tuple[tuple[str, str], ...]) -> list[str]:
