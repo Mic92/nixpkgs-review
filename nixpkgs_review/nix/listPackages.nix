@@ -22,6 +22,17 @@ in
 builtins.listToAttrs (
   map (system: {
     name = system;
-    value = forSystem system;
+    value = {
+      recurseForDerivations = true;
+      packages = forSystem system;
+      # nix-eval-jobs emits no rows for an empty package set. Give each
+      # system its own row outside the package namespace so a missing
+      # system can be distinguished from a valid empty one.
+      present = builtins.derivation {
+        inherit system;
+        name = "nixpkgs-review-system";
+        builder = "unused";
+      };
+    };
   }) systems
 )

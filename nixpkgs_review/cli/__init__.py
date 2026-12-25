@@ -13,6 +13,7 @@ from re import Pattern
 from shutil import which
 from typing import TYPE_CHECKING, Any, cast
 
+from nixpkgs_review.base_eval_cache import DEFAULT_MAX_ENTRIES
 from nixpkgs_review.utils import nix_nom_tool
 
 from .approve import approve_command
@@ -51,6 +52,18 @@ def json_type(
         raise argparse.ArgumentTypeError(msg) from e
     else:
         return result
+
+
+def non_negative_int_type(s: str) -> int:
+    try:
+        value = int(s)
+    except ValueError as e:
+        msg = f"'{s}' is not a valid integer"
+        raise argparse.ArgumentTypeError(msg) from e
+    if value < 0:
+        msg = f"expected a non-negative integer, got {value}"
+        raise argparse.ArgumentTypeError(msg)
+    return value
 
 
 def pr_flags(
@@ -359,6 +372,36 @@ def common_flags() -> list[CommonFlag]:
             default=None,
             help="Store for evaluation artifacts, passed verbatim to nix as "
             "`--eval-store` (e.g. `auto` to keep evaluation local with a remote --store)",
+        ),
+        CommonFlag(
+            "--base-eval-cache",
+            action="store_true",
+            help="Reuse local base evaluations across reviews of the same revision "
+            "(also NIXPKGS_REVIEW_BASE_EVAL_CACHE=1). Only enable for package sets "
+            "independent of temporary paths and other ambient inputs.",
+        ),
+        CommonFlag(
+            "--base-eval-cache-dir",
+            type=Path,
+            default=None,
+            help="Enable the base evaluation cache and choose its directory "
+            "(defaults to `$NIXPKGS_REVIEW_BASE_EVAL_CACHE_DIR` or "
+            "`<cache-dir>/nixpkgs-review/base-eval-cache`)",
+        ),
+        CommonFlag(
+            "--no-base-eval-cache",
+            action="store_true",
+            default=False,
+            help="Disable reading and writing the base `list_packages` evaluation cache "
+            "(also configurable via `NIXPKGS_REVIEW_NO_BASE_EVAL_CACHE=1`)",
+        ),
+        CommonFlag(
+            "--base-eval-cache-max-entries",
+            type=non_negative_int_type,
+            default=None,
+            help="Maximum number of cached base evaluations to retain via LRU eviction "
+            f"(defaults to `$NIXPKGS_REVIEW_BASE_EVAL_CACHE_MAX_ENTRIES` or {DEFAULT_MAX_ENTRIES}; "
+            "0 disables caching)",
         ),
     ]
 

@@ -16,6 +16,14 @@ from typing import TYPE_CHECKING, Any, Final, cast
 from urllib.error import URLError
 
 from . import git, http_requests
+from .base_eval_cache import (
+    BaseEvalCacheConfig,
+    BaseEvalCacheKeyInputs,
+    base_eval_cache_config_from_args,
+    build_cache_key,
+    get_or_compute_base_packages,
+    is_full_commit_sha,
+)
 from .builddir import Builddir
 from .errors import NixpkgsReviewError
 from .github import GithubClient, GitHubPullRequest, github_repo_from_remote
@@ -95,6 +103,7 @@ class ReviewConfig:
     show_logs: bool = False
     show_pr_info: bool = True
     included_prs: list[int] = field(default_factory=list)
+    base_eval_cache: BaseEvalCacheConfig = field(default_factory=BaseEvalCacheConfig)
 
 
 def _prefix_with_pkgs(packages: set[str], pkgs: str | None) -> set[str]:
@@ -450,9 +459,8 @@ class Review:
 
         print("Local evaluation for computing rebuilds")
 
-        base_packages: dict[System, list[Package]] = list_packages(
-            self.build_config,
-            self.systems,
+        base_packages: dict[System, list[Package]] = self._list_base_packages(
+            base_commit
         )
 
         if head_commit is None:
@@ -490,6 +498,88 @@ class Review:
             self.git_checkout(base_commit)
 
         return self.build(changed_attrs, self.shell_options.build_args)
+
+    def _resolve_base_rev(self, base_commit: str) -> str | None:
+        if is_full_commit_sha(base_commit):
+            return base_commit.lower()
+        try:
+            resolved = git.verify_commit_hash(f"{base_commit}^{{commit}}")
+        except NixpkgsReviewError:
+            return None
+        return resolved.lower() if is_full_commit_sha(resolved) else None
+
+    def _list_base_packages(self, base_commit: str) -> dict[System, list[Package]]:
+        cache_config = self.review_config.base_eval_cache
+        if not cache_config.enabled or cache_config.max_entries < 1:
+            return list_packages(self.build_config, self.systems, check_meta=False)
+
+        base_rev = self._resolve_base_rev(base_commit)
+        if base_rev is None:
+            return list_packages(self.build_config, self.systems, check_meta=False)
+
+        if self.review_config.included_prs:
+            if self._included_pr_revs is None or len(self._included_pr_revs) != len(
+                self.review_config.included_prs
+            ):
+                return list_packages(self.build_config, self.systems, check_meta=False)
+            included_pr_revs = list(self._included_pr_revs)
+        else:
+            included_pr_revs = []
+
+        # PackageFilter regex/skip filters are applied downstream in
+        # filter_packages_per_system(), so base list_packages output depends
+        # only on build_config.pkgs and the full evaluation inputs below.
+        key = build_cache_key(
+            BaseEvalCacheKeyInputs(
+                base_rev=base_rev,
+                included_pr_revs=included_pr_revs,
+                systems=self.systems,
+                build_config=self.build_config,
+                extra_nixpkgs_config=self.review_config.extra_nixpkgs_config,
+                check_meta=False,
+                worktree_dir=self.builddir.worktree_dir,
+            )
+        )
+
+        def _evaluate() -> dict[
+            System, list[tuple[str, str, str, str | None, str | None]]
+        ]:
+            live = list_packages(self.build_config, self.systems, check_meta=False)
+            return {
+                system: [
+                    (p.pname, p.version, p.attr_path, p.store_path, p.position)
+                    for p in pkgs
+                ]
+                for system, pkgs in live.items()
+            }
+
+        result = get_or_compute_base_packages(
+            cache_config=cache_config,
+            key=key,
+            systems=self.systems,
+            evaluator=_evaluate,
+            on_wait=lambda digest: info(
+                f"Waiting for concurrent base package evaluation ({digest[:12]})..."
+            ),
+        )
+        if result.status == "hit" and result.cache_key is not None:
+            info(f"Using cached base package evaluation ({result.cache_key[:12]})")
+        elif result.status == "miss" and result.cache_key is not None:
+            info(f"Cached base package evaluation ({result.cache_key[:12]})")
+
+        return {
+            system: [
+                Package(
+                    pname=pname,
+                    version=version,
+                    attr_path=attr_path,
+                    store_path=store_path,
+                    position=position,
+                )
+                for pname, version, attr_path, store_path, position in pkgs
+            ]
+            for system, pkgs in result.packages.items()
+        }
 
     def git_worktree(self, commit: str) -> None:
         # Prune stale worktree metadata in case the cache directory was
@@ -776,6 +866,39 @@ def list_packages(
 
     Compared to `nix-env -qaP` this bounds memory per worker and evaluates
     systems and attributes in parallel."""
+    packages = _list_packages_once(build_config, systems, check_meta=check_meta)
+    # A system marker can survive the loss of all its package rows. Confirm
+    # an apparent empty set independently before diffing or caching it.
+    for system, rows in packages.items():
+        if rows:
+            continue
+        confirmed = _list_packages_once(
+            build_config, {system}, check_meta=check_meta, direct=True
+        )
+        if confirmed[system]:
+            msg = f"Failed to list packages: missing package output for {system}"
+            raise NixpkgsReviewError(msg)
+    return packages
+
+
+def _list_packages_once(
+    build_config: BuildConfig,
+    systems: set[System],
+    *,
+    check_meta: bool,
+    direct: bool = False,
+) -> dict[System, list[Package]]:
+    expr = (
+        f"import {LIST_PACKAGES_NIX} "
+        f"{{ systems = builtins.fromJSON ''{json.dumps(sorted(systems))}''; "
+        f"pkgs = {json.dumps(build_config.pkgs)}; }}"
+    )
+    # For a direct recheck, traverse the single system's subtree as the
+    # evaluation root. Its marker is still required, but paths omit the
+    # system prefix.
+    if direct:
+        (only_system,) = systems
+        expr = f"builtins.head (builtins.attrValues ({expr}))"
     cmd = [
         "nix-eval-jobs",
         "--workers",
@@ -786,14 +909,11 @@ def list_packages(
         *(["--meta"] if check_meta else []),
         *nix_common_flags(build_config),
         "--expr",
-        (
-            f"import {LIST_PACKAGES_NIX} "
-            f"{{ systems = builtins.fromJSON ''{json.dumps(sorted(systems))}''; "
-            f"pkgs = {json.dumps(build_config.pkgs)}; }}"
-        ),
+        expr,
     ]
     info("$ " + shlex.join(cmd))
     packages: dict[System, list[Package]] = {system: [] for system in systems}
+    missing_systems = systems.copy()
     # keep nix-env -A semantics: attr paths are relative to <nixpkgs>
     prefix = [build_config.pkgs] if build_config.pkgs else []
     # Per-attribute eval errors also end up on stderr, thousands of them for
@@ -804,13 +924,27 @@ def list_packages(
         subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=stderr, text=True) as proc,
     ):
         assert proc.stdout is not None
+        listing_error = None
         for line in proc.stdout:
             job = json.loads(line)
-            # aliases that throw, meta.broken/unfree refusals, ...: nix-env
-            # skipped those silently as well
+            path = job.get("attrPath") or []
+            path = [only_system, *path] if direct else path
             if "error" in job:
+                # Ordinary package refusals (broken packages, aliases, etc.)
+                # are expected below <system>.packages. A failure at or
+                # above that root loses an entire inventory.
+                if job.get("fatal") or len(path) < 3:
+                    listing_error = job["error"]
                 continue
-            system, *attr = job["attrPath"]
+            match path:
+                case [system, "present"]:
+                    missing_systems.discard(system)
+                    continue
+                case [system, "packages", *attr] if system in systems:
+                    pass
+                case _:
+                    listing_error = f"unexpected evaluator path {path!r}"
+                    continue
             pname, version = _parse_drv_name(job["name"])
             packages[system].append(
                 Package(
@@ -827,6 +961,12 @@ def list_packages(
             msg = (
                 f"Failed to list packages: nix-eval-jobs exited with {proc.returncode}"
             )
+            raise NixpkgsReviewError(msg)
+        if listing_error is not None:
+            msg = f"Failed to list packages: {listing_error}"
+            raise NixpkgsReviewError(msg)
+        if missing_systems:
+            msg = f"Failed to list packages: missing system output for {', '.join(sorted(missing_systems))}"
             raise NixpkgsReviewError(msg)
     return packages
 
@@ -1048,6 +1188,7 @@ def _review_from_args(
             extra_nixpkgs_config=args.extra_nixpkgs_config,
             systems=args.systems.split(" "),
             eval_type="local",
+            base_eval_cache=base_eval_cache_config_from_args(args),
         ),
         shell_options=ShellOptions(
             no_shell=args.no_shell,
