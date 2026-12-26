@@ -23,6 +23,7 @@ from .nix import (
     Attr,
     BuildConfig,
     ShellConfig,
+    check_eval_error,
     multi_system_eval,
     nix_build,
     nix_common_flags,
@@ -809,6 +810,7 @@ def list_packages(
             # aliases that throw, meta.broken/unfree refusals, ...: nix-env
             # skipped those silently as well
             if "error" in job:
+                check_eval_error(job)
                 continue
             system, *attr = job["attrPath"]
             pname, version = _parse_drv_name(job["name"])
